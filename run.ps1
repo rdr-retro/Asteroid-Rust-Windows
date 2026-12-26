@@ -153,6 +153,7 @@ if ($arg -eq '' -or $arg -eq 'eclair' -or $arg -eq '--froyo') {
         $classic = @()
     } else {
         $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
+    }
     $storage = Join-Path $base 'froyo-local\sdcard'
     foreach ($name in $classic) {
         if (-not (Add-Apk (Join-Path $sourceDir "$name.apk"))) {
