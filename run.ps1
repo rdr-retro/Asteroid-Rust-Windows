@@ -30,6 +30,9 @@ function Write-Fail([string]$message, [int]$code = 1) {
 }
 
 $appsDir = Join-Path $base 'android-2.0-local\apps'
+$eclairDir = $appsDir
+$classicDir = $appsDir
+$froyoDir = $appsDir
 $dir34 = Join-Path $base 'android-3-4-local'
 $dir17 = Join-Path $base 'android-17-local'
 
