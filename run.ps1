@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env pwsh
+#!/usr/bin/env pwsh
 # Lanzador local para Windows. Los APK y datos viven fuera del repositorio.
 # Equivalente a run.sh (Ubuntu) adaptado a PowerShell, con las apps de
 # Android 2.0 Eclair, 3/4 y 17 disponibles en el directorio padre.
@@ -152,7 +152,7 @@ if ($arg -eq '' -or $arg -eq 'eclair' -or $arg -eq '--froyo') {
         $sourceDir = $froyoDir
         $classic = @()
     } else {
-        $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
+        $classic = @()
     }
     $storage = Join-Path $base 'froyo-local\sdcard'
     foreach ($name in $classic) {
