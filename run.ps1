@@ -152,7 +152,7 @@ if ($arg -eq '' -or $arg -eq 'eclair' -or $arg -eq '--froyo') {
         $sourceDir = $froyoDir
         $classic = @()
     } else {
-        $classic = @()
+        $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
     }
     $storage = Join-Path $base 'froyo-local\sdcard'
     foreach ($name in $classic) {
