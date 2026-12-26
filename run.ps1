@@ -150,10 +150,9 @@ if ($arg -eq '' -or $arg -eq 'eclair' -or $arg -eq '--froyo') {
         $state = Join-Path $base 'froyo-local'
         $apk = Join-Path $froyoDir 'Launcher2.apk'
         $sourceDir = $froyoDir
-        $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
+        $classic = @()
     } else {
         $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
-    }
     $storage = Join-Path $base 'froyo-local\sdcard'
     foreach ($name in $classic) {
         if (-not (Add-Apk (Join-Path $sourceDir "$name.apk"))) {
