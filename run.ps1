@@ -1,6 +1,7 @@
 ﻿#!/usr/bin/env pwsh
 # Lanzador local para Windows. Los APK y datos viven fuera del repositorio.
-# Equivalente a run.sh (Ubuntu) adaptado a PowerShell.
+# Equivalente a run.sh (Ubuntu) adaptado a PowerShell, con las apps de
+# Android 2.0 Eclair, 3/4 y 17 disponibles en el directorio padre.
 $ErrorActionPreference = 'Continue'
 
 $repo = $PSScriptRoot
@@ -11,10 +12,10 @@ function Write-Usage {
     $lines = @(
         'ASTEROID - Android 2.x Compatibility Layer',
         'Uso: .\run.ps1                Escritorio de Android 17',
-        '     .\run.ps1 eclair         Escritorio antiguo, con las apps de Android 2.0',
+        '     .\run.ps1 eclair         Escritorio antiguo, con las apps de Android 2.0 Eclair',
         '     .\run.ps1 Minecraft      Minecraft 1.26.62.1 (Android 17)',
-        '     .\run.ps1 Calculator     APK individual de Android 2.0',
-        '     .\run.ps1 --lista        APK disponibles de Android 2.0',
+        '     .\run.ps1 <nombre>       APK individual (Eclair, 3/4 o Android 17)',
+        '     .\run.ps1 --lista        APK disponibles',
         'Apps de Android 3/4: copia el APK en android-3-4-local\instaladas\',
         'Apps de Android 17: copia el APK en android-17-local\instaladas\',
         '  (si viene en partes, en una subcarpeta: base.apk y sus split_*.apk)',
@@ -28,12 +29,39 @@ function Write-Fail([string]$message, [int]$code = 1) {
     exit $code
 }
 
+$appsDir = Join-Path $base 'android-2.0-local\apps'
+$dir34 = Join-Path $base 'android-3-4-local'
+$dir17 = Join-Path $base 'android-17-local'
+
+# Busca un APK por nombre en todos los repositorios locales de APK.
+function Find-Apk([string]$name) {
+    if ($name -match '\.apk$') { $name = $name.Substring(0, $name.Length - 4) }
+    if ($name -notmatch '^[A-Za-z0-9_.-]+$') { return $null }
+    $candidates = @(
+        @{ dir = $eclairDir; profile = '' },
+        @{ dir = $classicDir; profile = '' },
+        @{ dir = (Join-Path $dir34 'apps'); profile = '' },
+        @{ dir = (Join-Path $dir34 'instaladas'); profile = '' },
+        @{ dir = (Join-Path $dir17 'instaladas'); profile = 'Android17' }
+    )
+    foreach ($c in $candidates) {
+        $file = Join-Path $c.dir "$name.apk"
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            return @{ path = $file; profile = $c.profile }
+        }
+        $bundle = Join-Path $c.dir "$name\base.apk"
+        if (Test-Path -LiteralPath $bundle -PathType Leaf) {
+            return @{ path = $bundle; profile = $c.profile }
+        }
+    }
+    return $null
+}
+
 if ($args.Count -gt 1) {
     Write-Usage
     exit 2
 }
 $arg = if ($args.Count -eq 1) { [string]$args[0] } else { '' }
-$appsDir = Join-Path $base 'android-2.0-local\apps'
 
 switch ($arg) {
     { $_ -eq '--help' -or $_ -eq '-h' } {
@@ -45,16 +73,24 @@ switch ($arg) {
         exit 0
     }
     '--lista' {
-        if (Test-Path -LiteralPath $appsDir -PathType Container) {
-            Get-ChildItem -LiteralPath $appsDir -Filter '*.apk' -File |
-                ForEach-Object { $_.BaseName }
+        $names = New-Object 'System.Collections.Generic.SortedSet[string]'
+        foreach ($d in @($eclairDir, $classicDir, $froyoDir,
+                         (Join-Path $dir34 'apps'), (Join-Path $dir34 'instaladas'),
+                         (Join-Path $dir17 'instaladas'))) {
+            if (Test-Path -LiteralPath $d -PathType Container) {
+                Get-ChildItem -LiteralPath $d -Filter '*.apk' -File | ForEach-Object { [void]$names.Add($_.BaseName) }
+            }
         }
+        if (Test-Path -LiteralPath (Join-Path $dir17 'instaladas') -PathType Container) {
+            Get-ChildItem -LiteralPath (Join-Path $dir17 'instaladas') -Filter 'base.apk' -File -Recurse |
+                ForEach-Object { [void]$names.Add($_.Directory.Name) }
+        }
+        foreach ($n in $names) { Write-Host $n }
         exit 0
     }
-    { $_ -eq '' -or $_ -eq 'eclair' -or $_ -eq 'Minecraft' } { }
+    { $_ -eq '' -or $_ -eq 'eclair' -or $_ -eq '--froyo' -or $_ -eq 'Minecraft' } { }
     default {
-        $candidate = Join-Path $appsDir "$arg.apk"
-        if ($arg -notmatch '^[A-Za-z0-9_]+$' -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        if (-not (Find-Apk $arg)) {
             Write-Fail 'APK desconocido. Consulta .\run.ps1 --lista' 2
         }
     }
@@ -85,58 +121,67 @@ function Test-Market {
     return ((Get-FileHash -LiteralPath $market -Algorithm SHA256).Hash.ToLowerInvariant() -eq $marketSha)
 }
 
+function Add-Apk([string]$file) {
+    if ((Test-Path -LiteralPath $file -PathType Leaf) -and ((Get-Item -LiteralPath $file).Length -gt 0)) {
+        $install.Add($file)
+        return $true
+    }
+    return $false
+}
+
 $install = New-Object 'System.Collections.Generic.List[string]'
 $size = '720x1280'
 $extra = New-Object 'System.Collections.Generic.List[string]'
 
-if ($arg -eq '' -or $arg -eq 'eclair') {
-    # Los dos escritorios comparten tarjeta SD y datos; cada app guarda los
+if ($arg -eq '' -or $arg -eq 'eclair' -or $arg -eq '--froyo') {
+    # Los escritorios comparten tarjeta SD y datos; cada app guarda los
     # suyos en el espacio de su version de Android.
     $state = Join-Path $base 'android-2.0-local\escritorio-eclair'
     $apk = Join-Path $repo 'crates\apk\assets\inicio.apk'
     $classic = @()
+    $sourceDir = $eclairDir
     if ($arg -eq 'eclair') {
-        $apk = Join-Path $appsDir 'Launcher.apk'
+        $apk = Join-Path $eclairDir 'Launcher.apk'
+        $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
+    } elseif ($arg -eq '--froyo') {
+        $state = Join-Path $base 'froyo-local'
+        $apk = Join-Path $froyoDir 'Launcher2.apk'
+        $sourceDir = $froyoDir
+        $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
+    } else {
         $classic = @('Calculator', 'Settings', 'Music', 'AlarmClock', 'Browser', 'Contacts', 'Camera', 'Mms')
     }
     $storage = Join-Path $base 'froyo-local\sdcard'
     foreach ($name in $classic) {
-        $file = Join-Path $appsDir "$name.apk"
-        if (Test-Path -LiteralPath $file -PathType Leaf) {
-            $install.Add($file)
-        } else {
-            [Console]::Error.WriteLine("Falta $file")
+        if (-not (Add-Apk (Join-Path $sourceDir "$name.apk"))) {
+            [Console]::Error.WriteLine("Falta $name.apk en $sourceDir")
         }
     }
     # Instalador de paquetes original de Android 2.0: recibe el APK
     # que descarga Market 2 (ACTION_VIEW application/vnd.android.package-archive).
-    $installer = Join-Path $appsDir 'PackageInstaller.apk'
-    if (Test-Path -LiteralPath $installer -PathType Leaf) {
-        $install.Add($installer)
-    } else {
-        [Console]::Error.WriteLine("Falta $installer")
+    if (-not (Add-Apk (Join-Path $sourceDir 'PackageInstaller.apk'))) {
+        [Console]::Error.WriteLine('Falta PackageInstaller.apk')
     }
-    # Apps de Android 3/4 instaladas (perfil automatico por minSdk/targetSdk):
-    # cualquier APK copiado en android-3-4-local\instaladas aparece en el cajon.
-    $dir34 = Join-Path $base 'android-3-4-local\instaladas'
-    if (Test-Path -LiteralPath $dir34 -PathType Container) {
-        Get-ChildItem -LiteralPath $dir34 -Filter '*.apk' -File | ForEach-Object { $install.Add($_.FullName) }
+    # Apps de Android 3/4 (perfil automatico por minSdk/targetSdk).
+    foreach ($d in @((Join-Path $dir34 'apps'), (Join-Path $dir34 'instaladas'))) {
+        if (Test-Path -LiteralPath $d -PathType Container) {
+            Get-ChildItem -LiteralPath $d -Filter '*.apk' -File | ForEach-Object { [void](Add-Apk $_.FullName) }
+        }
     }
-    # Apps de Android 17 (perfil Android17, SystemUI 17): Peek 1.1.39.
+    # Apps de Android 17 (perfil Android17, SystemUI 17).
     # Las que vienen en varias partes (App Bundle) van en su propia carpeta:
     # base.apk y, al lado, sus split_*.apk.
-    $dir17 = Join-Path $base 'android-17-local\instaladas'
-    if (Test-Path -LiteralPath $dir17 -PathType Container) {
-        Get-ChildItem -LiteralPath $dir17 -Filter '*.apk' -File | ForEach-Object { $install.Add($_.FullName) }
-        Get-ChildItem -LiteralPath $dir17 -Filter 'base.apk' -File -Recurse | ForEach-Object { $install.Add($_.FullName) }
+    $instaladas = Join-Path $dir17 'instaladas'
+    if (Test-Path -LiteralPath $instaladas -PathType Container) {
+        Get-ChildItem -LiteralPath $instaladas -Filter '*.apk' -File | ForEach-Object { [void](Add-Apk $_.FullName) }
+        Get-ChildItem -LiteralPath $instaladas -Filter 'base.apk' -File -Recurse | ForEach-Object { [void](Add-Apk $_.FullName) }
     }
     # Motor web del sistema (WebView de Android 17) y nuestro navegador.
-    $engine = Join-Path $base 'android-17-local\webview-xperia\base.apk'
-    if (Test-Path -LiteralPath $engine -PathType Leaf) {
-        $install.Add($engine)
-        $install.Add((Join-Path $repo 'crates\apk\assets\navegador.apk'))
-    } else {
+    $engine = Join-Path $dir17 'webview-xperia\base.apk'
+    if (-not (Add-Apk $engine)) {
         [Console]::Error.WriteLine("Sin motor web: falta $engine")
+    } else {
+        [void](Add-Apk (Join-Path $repo 'crates\apk\assets\navegador.apk'))
     }
     if (Test-Market) {
         $install.Add($market)
@@ -144,15 +189,25 @@ if ($arg -eq '' -or $arg -eq 'eclair') {
         [Console]::Error.WriteLine('Market 2 no se pudo descargar o verificar. Se abrira el escritorio sin la tienda.')
     }
 } elseif ($arg -eq 'Minecraft') {
-    $state = Join-Path $base 'android-17-local\ventana\Minecraft'
-    $apk = Join-Path $base 'android-17-local\instaladas\Minecraft.apk'
+    $state = Join-Path $dir17 'ventana\Minecraft'
+    $apk = Join-Path $dir17 'instaladas\Minecraft.apk'
     $storage = Join-Path $state 'sdcard'
     $extra.Add('--profile')
     $extra.Add('Android17')
     $size = '1280x720'
 } else {
+    $found = Find-Apk $arg
+    $apk = $found.path
+    if ($found.profile) {
+        $extra.Add('--profile')
+        $extra.Add($found.profile)
+    }
     $state = Join-Path $base "android-2.0-local\ventana\$arg"
-    $apk = Join-Path $appsDir "$arg.apk"
+    $apkName = [System.IO.Path]::GetFileNameWithoutExtension($apk)
+    if ($apkName -eq 'base') { $apkName = Split-Path -Leaf (Split-Path -Parent $apk) }
+    if ($found.profile -eq 'Android17') {
+        $state = Join-Path $dir17 "ventana\$apkName"
+    }
     $storage = Join-Path $state 'sdcard'
 }
 
@@ -207,4 +262,3 @@ if ($code -ne 0) {
     }
 }
 exit $code
-

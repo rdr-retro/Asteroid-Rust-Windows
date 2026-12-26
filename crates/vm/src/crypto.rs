@@ -43,6 +43,34 @@ pub(crate) fn os_random(n: usize) -> Vec<u8> {
             return out;
         }
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let mut done = 0;
+        while done < n {
+            let chunk = (n - done).min(u32::MAX as usize) as u32;
+            let rc = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    out[done..done + chunk as usize].as_mut_ptr(),
+                    chunk,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            assert_eq!(rc, 0, "sin fuente de azar del sistema");
+            done += chunk as usize;
+        }
+        return out;
+    }
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut out))
         .expect("sin fuente de azar del sistema");
