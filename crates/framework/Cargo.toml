@@ -1,7 +1,8 @@
 [package]
-name = "android2-framework"
+name = "asteroid-framework"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 
 [dependencies]
-android2-binder = { path = "../binder" }
+asteroid-binder = { path = "../binder" }

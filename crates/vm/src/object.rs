@@ -1,4 +1,5 @@
 use super::*;
+use crate::elems::Elems;
 
 /// One central-directory entry of a parsed ZIP archive (compressed data
 /// retained until its entry becomes current).
@@ -54,16 +55,36 @@ pub struct RustStringPoolData {
     pub styles_start: u32,
 }
 
+/// Live TCP socket shared by a `java.net.Socket` and its
+/// input/output stream objects.
+#[derive(Clone)]
+pub struct TcpSocketHandle(pub std::sync::Arc<std::sync::Mutex<Option<std::net::TcpStream>>>);
+impl std::fmt::Debug for TcpSocketHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TcpSocketHandle")
+    }
+}
+impl PartialEq for TcpSocketHandle {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObjectKind {
+    /// Live TCP connection (Socket + its streams share the handle).
+    TcpSocket(TcpSocketHandle),
+    /// java.util.zip.Deflater / Inflater.
+    Zlib(crate::zlib::ZHandle),
     Ordinary,
     RustString(String),
+    /// Lo que MessageDigest o Mac han recibido hasta ahora.
+    DigestInput(Vec<u8>),
     PrintStream,
     ClassObject(String),
     /// Array object: element class/primitive descriptor (without the
-    /// leading `[`) plus elements as 64-bit slots (object/int values are
-    /// zero-extended 32-bit words; long/double use the full slot).
-    Array { elem_type: String, elems: Vec<u64> },
+    /// leading `[`) plus its elements, stored at their own width.
+    Array { elem_type: String, elems: Elems },
     /// In-memory byte stream backing `java.io.InputStream` stubs
     /// (resource/classpath streams).
     InputStream { data: Vec<u8>, pos: usize },
@@ -100,6 +121,10 @@ pub enum ObjectKind {
     /// Wrapped comparator handle (0 = natural) backing the
     /// `Collections$ReverseComparator[WithComparator]` stubs.
     RustReverseComparator(u32),
+    /// org.json: valores Java en orden de inserción.
+    RustJsonObject(Vec<(String, u32)>),
+    RustJsonArray(Vec<u32>),
+    RustJsonTokener(crate::json::Tokens),
     /// Ordinal-sorted entries plus the enum key type descriptor
     /// backing `java.util.EnumMap` stubs.
     RustEnumMap { key_type: String, entries: Vec<(u32, u32)> },
@@ -291,6 +316,8 @@ pub enum ObjectKind {
     RustPattern { source: String, prog: RxProg },
     /// Match state backing `java.util.regex.Matcher` stubs.
     RustMatcher {
+        /// Where `appendReplacement` resumes copying the input.
+        append_pos: usize,
         prog: RxProg,
         text: Vec<char>,
         matched: Option<(usize, usize)>,
@@ -301,7 +328,9 @@ pub enum ObjectKind {
     RustWeakRef(u32),
     /// Per-instance value backing `java.lang.ThreadLocal` stubs
     /// (single-threaded model: one slot per ThreadLocal object).
-    RustThreadLocal(u32),
+    /// java.lang.ThreadLocal: (thread id, value) per thread that set or
+    /// initialised it; a missing entry means initialValue() is due.
+    RustThreadLocal(Vec<(u32, u32)>),
     /// Snapshot elements backing `HashMap$KeySet`/`HashMap$Values` views.
     RustCollectionView(Vec<u32>),
     /// Byte buffer + cursor backing the `android.os.Parcel` native
@@ -327,7 +356,7 @@ pub enum ObjectKind {
     /// Bytes plus cursor backing `java.nio.ByteBuffer` and its typed
     /// views; `pos`/`limit` are in element units (`scale` bytes each).
     RustByteBuffer {
-        data: Vec<u8>,
+        data: crate::bytes::SharedBytes,
         pos: usize,
         limit: usize,
         le: bool,
@@ -350,6 +379,10 @@ pub enum ObjectKind {
     },
     RustRandom { seed: u64, gauss_spare: Option<u64> },
     RustUuid { msb: u64, lsb: u64 },
+    RustBigInteger(crate::bigint::BigInt),
+    RustCertificate(Box<crate::x509::X509Cert>),
+    RustPublicKey(crate::x509::PublicKeyData),
+    RustX500Principal { der: Vec<u8>, name: String },
     RustWrappedCollection { target: u32, kind: WrapKind },
     /// Invocation handler and interfaces backing `java.lang.reflect.Proxy` stubs.
     RustProxy { handler: u32, interfaces: Vec<u32> },
@@ -695,8 +728,8 @@ impl MovieBits {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object {
-    pub class: String,
-    pub fields: HashMap<FieldKey, u32>,
+    pub class: ClassName,
+    pub fields: FieldMap,
     pub kind: ObjectKind,
     pub marked: bool,
 }
@@ -704,6 +737,11 @@ pub struct Object {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeFn {
+    AndroidFrameworkFn,
+    /// ASTEROID Éclair compatibility classes (eclair.rs).
+    EclairFn,
+    /// Package installation (installer.rs).
+    InstallerFn,
     PrintStreamPrint,
     PrintStreamPrintln,
     PrintStreamFormat,
@@ -712,10 +750,17 @@ pub enum NativeFn {
     AtomicIntegerFn,
     AtomicLongFn,
     AtomicBooleanFn,
+    UnsafeFn,
+    AtomicRefFn,
+    /// AtomicMarkableReference y AtomicStampedReference.
+    AtomicPairFn,
+    AtomicArrayFn,
+    AtomicUpdaterFn,
     CountDownLatchInit,
     CountDownLatchFn,
     BlockingQueueInit,
     BlockingQueueFn,
+    ExecutorFn,
     TimeUnitFn,
     LocalDateFn,
     LocalTimeFn,
@@ -735,6 +780,7 @@ pub enum NativeFn {
     BitSetFn,
     TreeMapInit,
     TreeMapFn,
+    MapConditionalFn,
     TreeSetInit,
     TreeSetFn,
     ReverseComparatorFn,
@@ -814,6 +860,7 @@ pub enum NativeFn {
     DataInputStreamReadInt,
     DataInputStreamReadLong,
     DataInputStreamReadShort,
+    DataInputStreamReadSmall,
     DataInputStreamReadUnsignedShort,
     DataInputStreamReadFloat,
     DataInputStreamReadDouble,
@@ -837,9 +884,13 @@ pub enum NativeFn {
     DataOutputStreamFlush,
     DataOutputStreamClose,
     ByteArrayOutputStreamInit,
+    OutputStreamWriteArray,
     ByteArrayOutputStreamWrite,
     ByteArrayOutputStreamToString,
     ByteArrayOutputStreamToByteArray,
+    ByteArrayOutputStreamSize,
+    ByteArrayOutputStreamReset,
+    ByteArrayOutputStreamWriteTo,
     StringLength,
     StringCharAt,
     StringEquals,
@@ -902,6 +953,7 @@ pub enum NativeFn {
     MapEntryGetValue,
     MapEntrySetValue,
     BufferedInputInit,
+    BufferedInputFn,
     BufferedOutputInit,
     BufferedOutputWrite,
     BufferedOutputFlush,
@@ -950,6 +1002,7 @@ pub enum NativeFn {
     BoxedStringInit,
     BoxedEquals,
     BoxedHashCode,
+    BoxedStaticHashCode,
     BooleanParseString,
     BooleanLogicalFn,
     ByteShortCompareFn,
@@ -1059,6 +1112,9 @@ pub enum NativeFn {
     StringBuilderEnsureCapacity,
     StringBuilderGetChars,
     StringBuilderIndexOf,
+    StringBuilderLastIndexOf,
+    StringBuilderReplace,
+    StringBuilderCapacity,
     StringHashCode,
     ArraysAsList,
     ArraysFill,
@@ -1086,6 +1142,8 @@ pub enum NativeFn {
     HashSetRemove,
     HashSetIterator,
     HashSetRemoveAll,
+    HashSetContainsAll,
+    HashSetRetainAll,
     HashSetEquals,
     HashSetHashCode,
     CharInit,
@@ -1150,6 +1208,7 @@ pub enum NativeFn {
     StreamMark,
     HashMapKeySet,
     HashMapValues,
+    MapViewFn,
     HashMapPutAll,
     ObjectFinalize,
     LocaleInit,
@@ -1171,6 +1230,9 @@ pub enum NativeFn {
     UuidInit,
     UuidFn,
     SecureRandomFn,
+    AccessControllerFn,
+    BigIntegerFn,
+    CertificateFn,
     MathSignumUlp,
     IntBitOps,
     LongBitOps,
@@ -1195,6 +1257,8 @@ pub enum NativeFn {
     ThreadGroupActiveCount,
     ThreadGroupEnumerate,
     ThreadGroupDestroy,
+    ThreadGroupUncaught,
+    BlockingDequeFn,
     ThreadGroupIsDestroyed,
     ArrayDequeFn,
     ProxyNewProxyInstance,
@@ -1237,7 +1301,10 @@ pub enum NativeFn {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MethodKind {
-    Code(CodeItem),
+    /// DEX bytecode plus index of the DEX it came from (multi-app:
+    /// each installed package brings its own DEX; references in the
+    /// bytecode resolve against that DEX, not the first app's).
+    Code { code: std::sync::Arc<CodeItem>, dex: usize },
     Native(NativeFn),
     /// Declared in DEX without code (abstract or native); not yet backed.
     Abstract,
@@ -1288,6 +1355,7 @@ pub enum VmError {
     Dex(DexError),
     UnknownClass(String),
     NoSuchMethod(String),
+    UnsatisfiedLink(String),
     NullPointer { pc: usize },
     BadHandle { handle: u32, pc: usize },
     ClassCast(String),
@@ -1317,6 +1385,14 @@ pub enum VmError {
     UnsupportedOperation,
     Security(String),
     FormatterClosed,
+    /// Cooperative thread model: an inline worker thread called
+    /// Object.wait() with no timeout and no work; it parks here and
+    /// Thread.start unwinds it instead of spinning forever.
+    ThreadParked,
+    /// A framework native throws a checked/specific Java exception
+    /// (descriptor, message), e.g. URISyntaxException or
+    /// SQLiteDoneException, catchable by the app like on Dalvik.
+    Throw(String, String),
 }
 
 impl From<DexError> for VmError {
@@ -1348,6 +1424,7 @@ impl fmt::Display for VmError {
             VmError::StepLimitExceeded { limit } => write!(f, "step limit {limit} exceeded"),
             VmError::Dex(e) => write!(f, "dex error: {e}"),
             VmError::UnknownClass(c) => write!(f, "unknown class {c}"),
+            VmError::UnsatisfiedLink(m) => write!(f, "unsatisfied link: {m}"),
             VmError::NoSuchMethod(m) => write!(f, "no such method {m}"),
             VmError::NullPointer { pc } => write!(f, "null pointer dereference at pc {pc}"),
             VmError::BadHandle { handle, pc } => write!(f, "bad object handle {handle} at pc {pc}"),
@@ -1419,8 +1496,15 @@ impl fmt::Display for VmError {
             VmError::Security(s) => {
                 write!(f, "java.lang.SecurityException: {s}")
             }
+            VmError::ThreadParked => {
+                write!(f, "inline worker thread parked in Object.wait() (cooperative model)")
+            }
             VmError::FormatterClosed => {
                 write!(f, "java.util.FormatterClosedException")
+            }
+            VmError::Throw(class, msg) => {
+                let name = crate::spaces::java_name(&class);
+                write!(f, "{name}: {msg}")
             }
         }
     }
@@ -1511,5 +1595,54 @@ impl Frame {
 
 /// Field identity: (defining class, name, type descriptor).
 pub type FieldKey = (String, String, String);
+
+/// FxHash (rustc's hasher): the VM's internal tables are keyed by its
+/// own handles and descriptors, so SipHash's flooding protection only
+/// cost time on every field access.
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) { self.add(i as u64); }
+    #[inline]
+    fn write_u32(&mut self, i: u32) { self.add(i as u64); }
+    #[inline]
+    fn write_u64(&mut self, i: u64) { self.add(i); }
+    #[inline]
+    fn write_usize(&mut self, i: usize) { self.add(i as u64); }
+    #[inline]
+    // Los bits bajos eligen el hueco y tras multiplicar solo dependen de las
+    // primeras letras: con miles de nombres cortos («LX/0aB;») chocarían todos.
+    fn finish(&self) -> u64 { self.hash ^ self.hash >> 32 }
+}
+
+pub type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+pub type FxMap<K, V> = HashMap<K, V, FxBuild>;
+pub use crate::fields::{ClassName, FieldMap};
 
 

@@ -1,5 +1,12 @@
 use super::*;
 
+#[allow(non_snake_case)]
+fn MAIN_THREAD_KEY() -> FieldKey {
+    ("Ljava/lang/Thread;".to_string(), "a2:main".to_string(), "Ljava/lang/Thread;".to_string())
+}
+pub(crate) const EXEC_WORKER: &str = "Lasteroid/vm/ExecutorWorker;";
+pub(crate) const EXEC_STATE: &str = "Ljava/util/concurrent/ThreadPoolExecutor;";
+
 type PathSnapshot = (Vec<u8>, Vec<(f32, f32)>, i32);
 type QuadSeg = [(f32, f32); 3];
 type CubicSeg = [(f32, f32); 4];
@@ -207,6 +214,234 @@ impl<'a> PmIter<'a> {
         nanos: i64,
     }
 
+/// Char -> byte index of one large immutable string, so charAt/length/
+/// indexOf/substring on a multi-MB JSON text cost O(1)/O(k) instead of
+/// copying and re-decoding the whole string on every call (Peek's
+/// Localization.json: ~100 µs per charAt).
+/// Keyed by handle plus the buffer's address, length and a sample of its
+/// bytes, so a recycled handle can never reuse a stale index.
+#[derive(Debug, Clone)]
+pub(crate) struct StrIndex {
+    handle: u32,
+    ptr: usize,
+    len: usize,
+    sample: u64,
+    nchars: usize,
+    ascii: bool,
+    /// Byte offset of char k * STR_MARK.
+    marks: Vec<usize>,
+}
+
+/// Index of a large HashMap whose keys are all Strings / boxed
+/// integers (equality decided natively): content hash -> positions.
+/// Valid while the entry Vec keeps the same buffer and length; every
+/// other mutation path drops it (hm_entries_mut, clear, kind changes).
+pub(crate) struct MapIndex {
+    ptr: usize,
+    len: usize,
+    /// None: some key needs equals(); use the linear scan.
+    by_hash: Option<crate::object::FxMap<u64, Vec<u32>>>,
+}
+
+const MAP_INDEX_MIN: usize = 16;
+
+const STR_MARK: usize = 256;
+const STR_INDEX_MIN: usize = 2048;
+const STR_INDEX_SLOTS: usize = 8;
+
+fn str_sample(s: &str) -> u64 {
+    let b = s.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let n = b.len();
+    for i in [0, n / 7, n / 3, n / 2, (2 * n) / 3, n.saturating_sub(1)] {
+        if let Some(&x) = b.get(i) {
+            h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
+impl StrIndex {
+    fn build(handle: u32, s: &str) -> StrIndex {
+        let ascii = s.is_ascii();
+        let mut marks = Vec::new();
+        let nchars = if ascii {
+            s.len()
+        } else {
+            let mut n = 0usize;
+            for (b, _) in s.char_indices() {
+                if n % STR_MARK == 0 {
+                    marks.push(b);
+                }
+                n += 1;
+            }
+            n
+        };
+        StrIndex { handle, ptr: s.as_ptr() as usize, len: s.len(), sample: str_sample(s), nchars, ascii, marks }
+    }
+
+    fn matches(&self, handle: u32, s: &str) -> bool {
+        self.handle == handle && self.ptr == s.as_ptr() as usize && self.len == s.len() && self.sample == str_sample(s)
+    }
+
+    /// Byte offset of char `i` (i <= nchars).
+    pub(crate) fn byte_of(&self, s: &str, i: usize) -> usize {
+        if self.ascii {
+            return i;
+        }
+        if i >= self.nchars {
+            return s.len();
+        }
+        let base = self.marks[i / STR_MARK];
+        let skip = i % STR_MARK;
+        match s[base..].char_indices().nth(skip) {
+            Some((b, _)) => base + b,
+            None => s.len(),
+        }
+    }
+
+    /// Char index of byte offset `b` (a char boundary).
+    pub(crate) fn char_of(&self, s: &str, b: usize) -> usize {
+        if self.ascii {
+            return b;
+        }
+        let k = match self.marks.binary_search(&b) {
+            Ok(k) => return k * STR_MARK,
+            Err(k) => k - 1,
+        };
+        k * STR_MARK + s[self.marks[k]..b].chars().count()
+    }
+}
+
+const SUBLIST: &str = "Ljava/util/AbstractList$SubList;";
+
+impl Vm {
+    /// Mutations of a subList view: applied to the backing list (which
+    /// enforces its own rules, e.g. unmodifiable lists still throw) and
+    /// mirrored in the view's own snapshot.
+    fn sublist_write(&mut self, view: u32, args: &[u32], name: &str, sig: &str, pc: usize) -> Result<Outcome, VmError> {
+        let field = |vm: &Vm, n: &str, t: &str| vm.object(view)
+            .and_then(|o| o.fields.get(&(SUBLIST.to_string(), n.to_string(), t.to_string())).copied())
+            .unwrap_or(0);
+        let parent = field(self, "a2:parent", "Ljava/util/List;");
+        let from = field(self, "a2:from", "I") as i32;
+        if parent == 0 {
+            return Err(VmError::UnsupportedOperation);
+        }
+        let mut items = self.collection_elems_snapshot(view).unwrap_or_default();
+        let len = items.len() as i32;
+        let oob = |i: i32| VmError::ArrayIndexOutOfBounds { index: i, len: len as usize, pc };
+        let out = match (name, sig) {
+            ("clear", _) => {
+                for i in (0..len).rev() {
+                    self.call_instance(parent, "remove", "(I)Ljava/lang/Object;", &[parent, (from + i) as u32])?;
+                }
+                items.clear();
+                Outcome::ReturnVoid
+            }
+            ("set", _) => {
+                let (i, v) = (args.get(1).copied().unwrap_or(0) as i32, args.get(2).copied().unwrap_or(0));
+                if i < 0 || i >= len { return Err(oob(i)); }
+                let old = self.call_instance(parent, "set", "(ILjava/lang/Object;)Ljava/lang/Object;", &[parent, (from + i) as u32, v])?;
+                items[i as usize] = v;
+                old
+            }
+            ("add", "(Ljava/lang/Object;)Z") | ("add", "(ILjava/lang/Object;)V") => {
+                let (i, v) = if args.len() >= 3 { (args[1] as i32, args[2]) } else { (len, args.get(1).copied().unwrap_or(0)) };
+                if i < 0 || i > len { return Err(oob(i)); }
+                self.call_instance(parent, "add", "(ILjava/lang/Object;)V", &[parent, (from + i) as u32, v])?;
+                items.insert(i as usize, v);
+                if args.len() >= 3 { Outcome::ReturnVoid } else { Outcome::ReturnInt(1) }
+            }
+            ("remove", "(I)Ljava/lang/Object;") => {
+                let i = args.get(1).copied().unwrap_or(0) as i32;
+                if i < 0 || i >= len { return Err(oob(i)); }
+                let old = self.call_instance(parent, "remove", "(I)Ljava/lang/Object;", &[parent, (from + i) as u32])?;
+                items.remove(i as usize);
+                old
+            }
+            ("remove", _) => {
+                let target = args.get(1).copied().unwrap_or(0);
+                match items.iter().position(|h| self.key_equals_mut(*h, target, pc)) {
+                    Some(i) => {
+                        self.call_instance(parent, "remove", "(I)Ljava/lang/Object;", &[parent, (from + i as i32) as u32])?;
+                        items.remove(i);
+                        Outcome::ReturnInt(1)
+                    }
+                    None => Outcome::ReturnInt(0),
+                }
+            }
+            ("addAll", _) => {
+                let (mut i, coll) = if args.len() >= 3 { (args[1] as i32, args[2]) } else { (len, args.get(1).copied().unwrap_or(0)) };
+                if i < 0 || i > len { return Err(oob(i)); }
+                let add = self.collection_elems_snapshot_mut(coll).unwrap_or_default();
+                for v in &add {
+                    self.call_instance(parent, "add", "(ILjava/lang/Object;)V", &[parent, (from + i) as u32, *v])?;
+                    items.insert(i as usize, *v);
+                    i += 1;
+                }
+                Outcome::ReturnInt(!add.is_empty() as i32)
+            }
+            _ => return Err(VmError::UnsupportedOperation),
+        };
+        if let Some(o) = self.heap.get_mut(view.wrapping_sub(1) as usize) {
+            o.kind = ObjectKind::RustCollectionView(items);
+        }
+        Ok(out)
+    }
+
+    /// Collection.toArray() / toArray(T[] a) semantics: fill `a` when it
+    /// is large enough (null-terminating a longer one), else a new array
+    /// of a's runtime type; Object[] without `a`.
+    pub(crate) fn elems_to_array(&mut self, elems: &[u32], dst: Option<u32>, pc: usize) -> Result<u32, VmError> {
+        if let Some(dst) = dst {
+            let dst_len = self.array_len_checked(dst, pc)?;
+            if dst_len >= elems.len() {
+                for (i, e) in elems.iter().enumerate() {
+                    self.array_set(dst, i as i32, *e as u64, pc)?;
+                }
+                if dst_len > elems.len() {
+                    self.array_set(dst, elems.len() as i32, 0, pc)?;
+                }
+                return Ok(dst);
+            }
+            let ty = self.object_class(dst).unwrap_or("[Ljava/lang/Object;").to_string();
+            let h = self.alloc_array(&ty, elems.len())?;
+            for (i, e) in elems.iter().enumerate() {
+                self.array_set(h, i as i32, *e as u64, pc)?;
+            }
+            return Ok(h);
+        }
+        let h = self.alloc_array("[Ljava/lang/Object;", elems.len())?;
+        for (i, e) in elems.iter().enumerate() {
+            self.array_set(h, i as i32, *e as u64, pc)?;
+        }
+        Ok(h)
+    }
+
+    /// The string behind `handle` and, when it is large, its char index.
+    /// Returns (index slot, nchars); the string itself is re-borrowed by
+    /// the caller through `string_value`.
+    pub(crate) fn str_index_of(&mut self, handle: u32) -> Option<usize> {
+        let s = match self.heap.get(handle.wrapping_sub(1) as usize).map(|o| &o.kind) {
+            Some(ObjectKind::RustString(s)) => s,
+            _ => return None,
+        };
+        if s.len() < STR_INDEX_MIN {
+            return None;
+        }
+        if let Some(k) = self.str_index.iter().position(|e| e.matches(handle, s)) {
+            return Some(k);
+        }
+        let e = StrIndex::build(handle, s);
+        if self.str_index.len() >= STR_INDEX_SLOTS {
+            self.str_index.remove(0);
+        }
+        self.str_index.push(e);
+        Some(self.str_index.len() - 1)
+    }
+}
+
 impl Vm {
     pub(super) fn overlay_dex_natives(&mut self) {
         let overlays: &[(&str, &str, &str, NativeFn)] = &[
@@ -270,6 +505,10 @@ impl Vm {
                 "(Ljava/lang/String;Ljava/lang/String;)V",
                 NativeFn::SystemPropertiesFn,
             ),
+            ("Landroid/os/Parcel;", "obtain", "()Landroid/os/Parcel;", NativeFn::ParcelFn),
+            ("Landroid/os/Parcel;", "recycle", "()V", NativeFn::ParcelFn),
+            ("Landroid/os/Parcel;", "writeByte", "(B)V", NativeFn::ParcelFn),
+            ("Landroid/os/Parcel;", "readByte", "()B", NativeFn::ParcelFn),
             ("Landroid/os/Parcel;", "dataSize", "()I", NativeFn::ParcelFn),
             ("Landroid/os/Parcel;", "dataAvail", "()I", NativeFn::ParcelFn),
             ("Landroid/os/Parcel;", "dataPosition", "()I", NativeFn::ParcelFn),
@@ -2844,16 +3083,35 @@ impl Vm {
             ),
         ];
         for (class, name, sig, kind) in overlays {
-            if let Some(info) = self.classes.get_mut(*class) {
-                for m in info
-                    .methods
-                    .iter_mut()
-                    .filter(|m| &m.name == name && &m.signature == sig)
-                {
-                    if matches!(m.kind, MethodKind::Abstract) {
-                        m.kind = MethodKind::Native(*kind);
-                    }
+            // Create the class/method when absent: Parcel, EventLog
+            // and friends are framework classes no app DEX defines,
+            // so overlay-only-if-present left them unregistered and
+            // every reference died with UnknownClass/NoSuchMethod.
+            let info = self.classes.entry(class.to_string()).or_insert_with(|| ClassInfo {
+                descriptor: class.to_string(),
+                superclass: Some("Ljava/lang/Object;".to_string()),
+                static_fields: Vec::new(),
+                instance_fields: Vec::new(),
+                methods: Vec::new(),
+            });
+            let mut found = false;
+            for m in info
+                .methods
+                .iter_mut()
+                .filter(|m| &m.name == name && &m.signature == sig)
+            {
+                found = true;
+                if matches!(m.kind, MethodKind::Abstract) {
+                    m.kind = MethodKind::Native(*kind);
                 }
+            }
+            if !found {
+                info.methods.push(MethodInfo {
+                    name: name.to_string(),
+                    access_flags: 0x0001,
+                    signature: sig.to_string(),
+                    kind: MethodKind::Native(*kind),
+                });
             }
         }
     }
@@ -2936,6 +3194,28 @@ impl Vm {
         Ok(Outcome::ReturnObject(receiver))
     }
 
+    /// Recurso de Java dentro de los APK del paquete: `apk!/entrada`.
+    fn apk_resource(&mut self, name: &str) -> Option<String> {
+        for apk in self.asset_apks() {
+            let host = self.host_path_for(&apk);
+            if self.zip_archive(&host).is_ok_and(|z| z.by_name.contains_key(name)) {
+                return Some(format!("{apk}!/{name}"));
+            }
+        }
+        None
+    }
+
+    /// `getResource`: URL `jar:file:/data/app/…/base.apk!/entrada`.
+    fn resource_url(&mut self, name: &str) -> Result<u32, VmError> {
+        let Some(p) = self.apk_resource(name) else { return Ok(0) };
+        let url = self.alloc_object("Ljava/net/URL;")?;
+        self.local_roots.push(url);
+        let text = self.alloc_string(&format!("jar:file:{p}"));
+        self.set_obj_field(url, "Ljava/net/URL;", "mUrl", "Ljava/lang/String;", text);
+        self.local_roots.pop();
+        Ok(url)
+    }
+
     pub(super) fn native_get_resource_as_stream(
         &mut self,
         args: &[u32],
@@ -2980,11 +3260,14 @@ impl Vm {
                 }
             }
         }
+        if data.is_none() {
+            data = self.apk_resource(&resolved).and_then(|p| self.android_file_bytes(&p));
+        }
         match data {
             Some(bytes) => {
                 let h = self.push_object(Object {
                     class: "Ljava/io/InputStream;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::InputStream { data: bytes, pos: 0 },
                                     marked: false,
                 });
@@ -3030,7 +3313,7 @@ impl Vm {
                 let arr = args.get(1).copied().unwrap_or(0);
                 let len = self.array_len_checked(arr, pc)?;
                 let mut bytes = Vec::with_capacity(len);
-                for i in 0..len { bytes.push(self.array_get_at(arr, i)? as u8); }
+                bytes.extend(self.bytes_of(arr, 0, len)?);
                 self.write_to_output(inner, &bytes, pc)?;
             }
             "([BII)V" => {
@@ -3038,7 +3321,7 @@ impl Vm {
                 let off = args.get(2).copied().unwrap_or(0) as usize;
                 let cnt = args.get(3).copied().unwrap_or(0) as usize;
                 let mut bytes = Vec::with_capacity(cnt);
-                for i in 0..cnt { bytes.push(self.array_get_at(arr, off + i)? as u8); }
+                bytes.extend(self.bytes_of(arr, off, cnt)?);
                 self.write_to_output(inner, &bytes, pc)?;
             }
             _ => {
@@ -3213,6 +3496,34 @@ impl Vm {
         let mut b = [0u8; 2];
         for slot in b.iter_mut() { *slot = self.read_byte_from_stream(inner, pc)? as u8; }
         Ok(Outcome::ReturnInt(i16::from_be_bytes(b) as i32))
+    }
+
+    /// readBoolean/readByte/readUnsignedByte/readChar/skipBytes;
+    /// EOF before a full value is EOFException, as in Java.
+    pub(super) fn native_dis_read_small(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        if receiver == 0 { return Err(VmError::NullPointer { pc }); }
+        let inner = self.dis_inner(receiver);
+        if name == "skipBytes" {
+            let n = args.get(1).copied().unwrap_or(0) as i32;
+            let mut done = 0;
+            while done < n && self.read_byte_from_stream(inner, pc)? >= 0 { done += 1; }
+            return Ok(Outcome::ReturnInt(done));
+        }
+        let count = if name == "readChar" { 2 } else { 1 };
+        let mut v: i32 = 0;
+        for _ in 0..count {
+            let b = self.read_byte_from_stream(inner, pc)?;
+            if b < 0 {
+                return Err(VmError::Throw("Ljava/io/EOFException;".into(), String::new()));
+            }
+            v = (v << 8) | b;
+        }
+        Ok(Outcome::ReturnInt(match name {
+            "readBoolean" => (v != 0) as i32,
+            "readByte" => v as u8 as i8 as i32,
+            _ => v,
+        }))
     }
 
     pub(super) fn native_dis_read_unsigned_short(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
@@ -3828,7 +4139,7 @@ impl Vm {
                 let write = self
                     .find_method(&out_class, "write", "([CII)V")
                     .ok_or_else(|| VmError::NoSuchMethod("target has no write".into()))?;
-                self.exec_method(&write, "([CII)V", &[out, arr, 0, buf.len() as u32], pc)?;
+                self.exec_method("", &write, "([CII)V", &[out, arr, 0, buf.len() as u32], pc)?;
                 Ok(Outcome::ReturnVoid)
             }
             _ => Err(VmError::NoSuchMethod(format!("CharArrayWriter.{name}"))),
@@ -4146,7 +4457,7 @@ impl Vm {
                 if inner != 0 {
                     if let Some(cls) = self.object_class(inner).map(|s| s.to_string()) {
                         if let Some(close) = self.find_method(&cls, "close", "()V") {
-                            let _ = self.exec_method(&close, "()V", &[inner], pc);
+                            let _ = self.exec_method("", &close, "()V", &[inner], pc);
                         }
                     }
                 }
@@ -4460,7 +4771,7 @@ impl Vm {
                 if inner != 0 {
                     if let Some(cls) = self.object_class(inner).map(|s| s.to_string()) {
                         if let Some(close) = self.find_method(&cls, "close", "()V") {
-                            let _ = self.exec_method(&close, "()V", &[inner], pc);
+                            let _ = self.exec_method("", &close, "()V", &[inner], pc);
                         }
                     }
                 }
@@ -4484,15 +4795,23 @@ impl Vm {
             first
         } else if first != 0 && self.object(first).map(|o| o.class == "Ljava/lang/String;").unwrap_or(false) {
             // FileReader: open file input stream
-            // create FileInputStream
-            let fis = self.alloc_object("Ljava/io/FileInputStream;").unwrap();
-            self.call_instance(fis, "<init>", "(Ljava/lang/String;)V", &[fis, first]).unwrap();
+            let fis = self.alloc_object("Ljava/io/FileInputStream;")?;
+            self.call_instance(fis, "<init>", "(Ljava/lang/String;)V", &[fis, first])?;
+            fis
+        } else if let Some(ObjectKind::RustFilePath(path)) =
+            self.object(first).map(|o| o.kind.clone())
+        {
+            // FileReader(File)
+            let fis = self.alloc_object("Ljava/io/FileInputStream;")?;
+            let ph = self.alloc_string(&path);
+            self.call_instance(fis, "<init>", "(Ljava/lang/String;)V", &[fis, ph])?;
             fis
         } else {
             first
         };
         let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
         obj.kind = ObjectKind::RustInputStreamReader(inner);
+        self.text_start(receiver, args.get(2).copied().unwrap_or(0));
         Ok(Outcome::ReturnVoid)
     }
 
@@ -4504,6 +4823,10 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 { return Err(VmError::NullPointer { pc }); }
         let inner = self.isr_inner(receiver);
+        if self.api_profile == ApiProfile::Android17 {
+            if name == "close" { return self.text_close(receiver, inner); }
+            return self.text_reader_call(args, sig, name, inner, true);
+        }
         match name {
             "read" => {
                 if sig == "()I" {
@@ -4548,13 +4871,23 @@ impl Vm {
             first
         } else if first != 0 && self.object(first).map(|o| o.class == "Ljava/lang/String;").unwrap_or(false) {
             let fos = self.alloc_object("Ljava/io/FileOutputStream;").unwrap();
-            self.call_instance(fos, "<init>", "(Ljava/lang/String;)V", &[fos, first]).unwrap();
+            let append = u32::from(args.get(2) == Some(&1));
+            self.call_instance(fos, "<init>", "(Ljava/lang/String;Z)V", &[fos, first, append])?;
+            fos
+        } else if let Some(ObjectKind::RustFilePath(path)) =
+            self.object(first).map(|o| o.kind.clone())
+        {
+            let fos = self.alloc_object("Ljava/io/FileOutputStream;").unwrap();
+            let ph = self.alloc_string(&path);
+            let append = u32::from(args.get(2) == Some(&1));
+            self.call_instance(fos, "<init>", "(Ljava/lang/String;Z)V", &[fos, ph, append])?;
             fos
         } else {
             first
         };
         let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
         obj.kind = ObjectKind::RustOutputStreamWriter(inner);
+        self.text_start(receiver, args.get(2).copied().unwrap_or(0));
         Ok(Outcome::ReturnVoid)
     }
 
@@ -4566,6 +4899,11 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 { return Err(VmError::NullPointer { pc }); }
         let inner = self.osw_inner(receiver);
+        if self.api_profile == ApiProfile::Android17 {
+            let r = self.text_writer_call(args, sig, name, inner, true);
+            if name == "close" { self.text_detach(receiver); }
+            return r;
+        }
         if inner == 0 && name != "close" && name != "flush" { /* allow */ }
         match name {
             "write" => {
@@ -4631,7 +4969,7 @@ impl Vm {
         if inner != 0 && !self.is_instance(inner, "Ljava/io/InputStream;") {
             return Err(VmError::NoSuchMethod("FilterInputStream.<init> requires an InputStream".into()));
         }
-        let field = android2_dex::FieldRef {
+        let field = asteroid_dex::FieldRef {
             class_type: "Ljava/io/FilterInputStream;".into(),
             name: "in".into(),
             field_type: "Ljava/io/InputStream;".into(),
@@ -4643,7 +4981,7 @@ impl Vm {
     pub(super) fn native_filter_input_fn(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 { return Err(VmError::NullPointer { pc }); }
-        let field = android2_dex::FieldRef {
+        let field = asteroid_dex::FieldRef {
             class_type: "Ljava/io/FilterInputStream;".into(),
             name: "in".into(),
             field_type: "Ljava/io/InputStream;".into(),
@@ -4655,28 +4993,16 @@ impl Vm {
                     "()I" => Ok(Outcome::ReturnInt(self.read_input_one(inner))),
                     "([B)I" => {
                         let arr = args.get(1).copied().unwrap_or(0);
-                        let len = args.get(2).copied().unwrap_or(0) as usize;
                         if arr == 0 { return Err(VmError::NullPointer { pc }); }
-                        let n = if inner == 0 { -1 } else {
-                            self.call_instance(inner, "read", "([B)I", &[inner, arr, 0, len as u32]).ok()
-                                .and_then(|o| match o { Outcome::ReturnInt(v) => Some(v), _ => None })
-                                .unwrap_or(-1)
-                        };
-                        Ok(Outcome::ReturnInt(n))
+                        let len = self.array_len(arr).unwrap_or(0);
+                        // Por la propia clase: puede tener datos guardados.
+                        self.call_instance(receiver, "read", "([BII)I", &[receiver, arr, 0, len as u32])
                     }
                     "([BII)I" => {
                         let arr = args.get(1).copied().unwrap_or(0);
-                        let off = args.get(2).copied().unwrap_or(0) as usize;
-                        let len = args.get(3).copied().unwrap_or(0) as usize;
                         if arr == 0 { return Err(VmError::NullPointer { pc }); }
-                        let mut n = 0usize;
-                        for _ in 0..len {
-                            let r = self.read_input_one(inner);
-                            if r == -1 { if n == 0 { return Ok(Outcome::ReturnInt(-1)); } break; }
-                            self.array_set(arr, (off + n) as i32, r as u64, pc)?;
-                            n += 1;
-                        }
-                        Ok(Outcome::ReturnInt(n as i32))
+                        if inner == 0 { return Ok(Outcome::ReturnInt(-1)); }
+                        self.call_instance(inner, "read", "([BII)I", &[inner, arr, args.get(2).copied().unwrap_or(0), args.get(3).copied().unwrap_or(0)])
                     }
                     _ => Err(VmError::NoSuchMethod(format!("InputStream.{}", name))),
                 }
@@ -4732,7 +5058,7 @@ impl Vm {
         if inner != 0 && !self.is_instance(inner, "Ljava/io/OutputStream;") {
             return Err(VmError::NoSuchMethod("FilterOutputStream.<init> requires an OutputStream".into()));
         }
-        let field = android2_dex::FieldRef {
+        let field = asteroid_dex::FieldRef {
             class_type: "Ljava/io/FilterOutputStream;".into(),
             name: "out".into(),
             field_type: "Ljava/io/OutputStream;".into(),
@@ -4744,7 +5070,7 @@ impl Vm {
     pub(super) fn native_filter_output_fn(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 { return Err(VmError::NullPointer { pc }); }
-        let field = android2_dex::FieldRef {
+        let field = asteroid_dex::FieldRef {
             class_type: "Ljava/io/FilterOutputStream;".into(),
             name: "out".into(),
             field_type: "Ljava/io/OutputStream;".into(),
@@ -4753,13 +5079,20 @@ impl Vm {
         match name {
             "write" => {
                 match sig {
+                    "([B)V" => {
+                        let arr = args.get(1).copied().unwrap_or(0);
+                        if arr == 0 { return Err(VmError::NullPointer { pc }); }
+                        let len = self.array_len(arr).unwrap_or(0);
+                        self.call_instance(receiver, "write", "([BII)V", &[receiver, arr, 0, len as u32])?;
+                        Ok(Outcome::ReturnVoid)
+                    }
                     "([BII)V" => {
                         let arr = args.get(1).copied().unwrap_or(0);
                         let off = args.get(2).copied().unwrap_or(0) as usize;
                         let len = args.get(3).copied().unwrap_or(0) as usize;
                         if arr == 0 { return Err(VmError::NullPointer { pc }); }
                         if inner != 0 {
-                            let _ = self.call_instance(inner, "write", "([BII)V", &[inner, arr, off as u32, len as u32]);
+                            self.call_instance(inner, "write", "([BII)V", &[inner, arr, off as u32, len as u32])?;
                         }
                         Ok(Outcome::ReturnVoid)
                     }
@@ -4768,7 +5101,7 @@ impl Vm {
                         if inner != 0 {
                             let buf = self.alloc_array("[B", 1).unwrap();
                             self.array_set(buf, 0, c as u64, pc)?;
-                            let _ = self.call_instance(inner, "write", "([BII)V", &[inner, buf, 0, 1]);
+                            self.call_instance(inner, "write", "([BII)V", &[inner, buf, 0, 1])?;
                         }
                         Ok(Outcome::ReturnVoid)
                     }
@@ -4776,12 +5109,17 @@ impl Vm {
                 }
             }
             "flush" => {
-                if sig == "()V" { Ok(Outcome::ReturnVoid) }
-                else { Err(VmError::NoSuchMethod(format!("OutputStream.{}", name))) }
+                if sig == "()V" {
+                    if inner != 0 { self.call_instance(inner, "flush", "()V", &[inner])?; }
+                    Ok(Outcome::ReturnVoid)
+                } else { Err(VmError::NoSuchMethod(format!("OutputStream.{}", name))) }
             }
             "close" => {
                 if sig == "()V" {
-                    if inner != 0 { let _ = self.call_instance(inner, "close", "()V", &[inner]); }
+                    // Primero lo pendiente; se cierra aunque eso falle.
+                    let flushed = self.call_instance(receiver, "flush", "()V", &[receiver]);
+                    if inner != 0 { self.call_instance(inner, "close", "()V", &[inner])?; }
+                    flushed?;
                     Ok(Outcome::ReturnVoid)
                 } else { Err(VmError::NoSuchMethod(format!("OutputStream.{}", name))) }
             }
@@ -4795,6 +5133,7 @@ impl Vm {
         let inner = args.get(1).copied().unwrap_or(0);
         let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
         obj.kind = ObjectKind::RustBufferedReader { inner, buf: Vec::new(), pos: 0 };
+        self.text_start(receiver, 0);
         Ok(Outcome::ReturnVoid)
     }
 
@@ -4807,6 +5146,10 @@ impl Vm {
             Some(ObjectKind::RustBufferedReader { inner, .. }) => *inner,
             _ => 0,
         };
+        if self.api_profile == ApiProfile::Android17 {
+            if name == "close" { return self.text_close(receiver, inner); }
+            return self.text_reader_call(args, sig, name, inner, false);
+        }
         if inner == 0 && name != "close" { /* may be 0 */ }
         match name {
             "read" => {
@@ -4862,6 +5205,7 @@ impl Vm {
         let inner = args.get(1).copied().unwrap_or(0);
         let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
         obj.kind = ObjectKind::RustBufferedWriter { inner, buf: Vec::new() };
+        self.text_start(receiver, 0);
         Ok(Outcome::ReturnVoid)
     }
 
@@ -4869,6 +5213,11 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 { return Err(VmError::NullPointer { pc }); }
         let inner = match self.object(receiver).map(|o| &o.kind) { Some(ObjectKind::RustBufferedWriter { inner, .. }) => *inner, _ => 0 };
+        if self.api_profile == ApiProfile::Android17 {
+            let r = self.text_writer_call(args, sig, name, inner, false);
+            if name == "close" { self.text_detach(receiver); }
+            return r;
+        }
         match name {
             "write" => {
                 let mut bytes: Vec<u8> = Vec::new();
@@ -4877,7 +5226,7 @@ impl Vm {
                     "([C)V" | "([CII)V" => {
                         let arr = args.get(1).copied().unwrap_or(0);
                         let (off, len) = if sig == "([CII)V" { (args.get(2).copied().unwrap_or(0) as usize, args.get(3).copied().unwrap_or(0) as usize) } else { (0usize, self.array_len_checked(arr, pc)?) };
-                        for i in 0..len { bytes.push(self.array_get_at(arr, off+i)? as u8); }
+                        bytes.extend(self.bytes_of(arr, off, len)?);
                     }
                     "(Ljava/lang/String;)V" => {
                         let s = args.get(1).copied().unwrap_or(0);
@@ -5190,7 +5539,7 @@ impl Vm {
     fn bs_alloc(&mut self, words: Vec<u64>, actual: usize) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/BitSet;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustBitSet { words, actual },
             marked: false,
         })
@@ -5521,20 +5870,73 @@ impl Vm {
         }
     }
 
-    pub(super) fn native_pq_init(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_pq_init(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 { return Err(VmError::NullPointer { pc }); }
         let mut elems: Vec<u32> = Vec::new();
-        if args.len() >= 2 {
-            let c = args.get(1).copied().unwrap_or(0);
-            if c != 0 && self.object(c).is_some() {
-                let snap = self.collection_elems_snapshot(c).unwrap_or_default();
-                elems = snap;
+        let mut comparator = 0u32;
+        match sig {
+            "(ILjava/util/Comparator;)V" => comparator = args.get(2).copied().unwrap_or(0),
+            "(Ljava/util/Comparator;)V" => comparator = args.get(1).copied().unwrap_or(0),
+            "(Ljava/util/Collection;)V" | "(Ljava/util/PriorityQueue;)V" | "(Ljava/util/SortedSet;)V" => {
+                let c = args.get(1).copied().unwrap_or(0);
+                if c == 0 {
+                    return Err(VmError::NullPointer { pc });
+                }
+                if let Some(snap) = self.collection_elems_snapshot(c) {
+                    elems = snap;
+                }
+                // A PriorityQueue or SortedSet keeps its ordering.
+                comparator = self.pq_comparator(c);
+                if comparator == 0 && !matches!(self.object(c).map(|o| &o.kind), Some(ObjectKind::RustPriorityQueue(_))) {
+                    if let Ok(Outcome::ReturnObject(cmp)) = self.call_instance(c, "comparator", "()Ljava/util/Comparator;", &[c]) {
+                        comparator = cmp;
+                    }
+                }
             }
+            _ => {}
         }
         let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
         obj.kind = ObjectKind::RustPriorityQueue(elems);
+        if comparator != 0 {
+            obj.fields.insert(Self::pq_comparator_key(), comparator);
+        }
         Ok(Outcome::ReturnVoid)
+    }
+
+    fn pq_comparator_key() -> crate::object::FieldKey {
+        ("Ljava/util/PriorityQueue;".to_string(), "a2:comparator".to_string(), "Ljava/util/Comparator;".to_string())
+    }
+
+    fn pq_comparator(&self, r: u32) -> u32 {
+        self.object(r).and_then(|o| o.fields.get(&Self::pq_comparator_key()).copied()).unwrap_or(0)
+    }
+
+    /// Queue order: the queue's Comparator, else natural ordering.
+    fn pq_cmp(&mut self, q: u32, a: u32, b: u32) -> i32 {
+        let cmp = self.pq_comparator(q);
+        if cmp == 0 {
+            return self.cmp_handles(a, b);
+        }
+        self.call_instance(cmp, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", &[cmp, a, b])
+            .ok()
+            .and_then(|o| match o { Outcome::ReturnInt(v) => Some(v), _ => None })
+            .unwrap_or(0)
+    }
+
+    /// Index of the head (least element) of a priority queue.
+    fn pq_head(&mut self, q: u32) -> Option<usize> {
+        let elems = self.pq_elems(q);
+        if elems.is_empty() {
+            return None;
+        }
+        let mut best = 0usize;
+        for i in 1..elems.len() {
+            if self.pq_cmp(q, elems[i], elems[best]) < 0 {
+                best = i;
+            }
+        }
+        Some(best)
     }
 
     fn pq_elems(&self, r: u32) -> Vec<u32> {
@@ -5566,42 +5968,46 @@ impl Vm {
             "clear" => { *self.pq_elems_mut(receiver, pc)? = Vec::new(); Ok(Outcome::ReturnVoid) }
             "contains" => {
                 let x = args.get(1).copied().unwrap_or(0);
-                let v = self.pq_elems(receiver).iter().any(|h| self.key_equals(*h, x));
+                let v = self.pq_elems(receiver).iter().any(|h| self.key_equals_mut(*h, x, pc));
                 Ok(Outcome::ReturnInt(v as i32))
             }
             "add" | "offer" => {
                 let x = args.get(1).copied().unwrap_or(0);
                 self.pq_elems_mut(receiver, pc)?.push(x);
+                self.wake_polls(receiver);
                 Ok(Outcome::ReturnInt(1))
             }
-            "peek" => {
-                let elems = self.pq_elems(receiver);
-                if elems.is_empty() { return Ok(Outcome::ReturnObject(0)); }
-                // find min
-                let mut best = elems[0];
-                for &e in &elems[1..] {
-                    if self.cmp_handles(e, best) < 0 { best = e; }
+            "peek" | "element" => match self.pq_head(receiver) {
+                Some(i) => Ok(Outcome::ReturnObject(self.pq_elems(receiver)[i])),
+                None if name == "element" => Err(VmError::Throw("Ljava/util/NoSuchElementException;".into(), String::new())),
+                None => Ok(Outcome::ReturnObject(0)),
+            },
+            // poll(); remove() is AbstractQueue's: poll or throw.
+            "poll" | "remove" if name == "poll" || args.len() == 1 => match self.pq_head(receiver) {
+                Some(i) => {
+                    let mut v = self.pq_elems(receiver);
+                    let best = v.remove(i);
+                    *self.pq_elems_mut(receiver, pc)? = v;
+                    Ok(Outcome::ReturnObject(best))
                 }
-                Ok(Outcome::ReturnObject(best))
-            }
-            "poll" => {
-                let elems = self.pq_elems(receiver);
-                if elems.is_empty() { return Ok(Outcome::ReturnObject(0)); }
-                // find min index
-                let mut best_idx = 0usize;
-                for i in 1..elems.len() {
-                    if self.cmp_handles(elems[i], elems[best_idx]) < 0 { best_idx = i; }
+                None if name == "remove" => Err(VmError::Throw("Ljava/util/NoSuchElementException;".into(), String::new())),
+                None => Ok(Outcome::ReturnObject(0)),
+            },
+            "addAll" => {
+                let c = args.get(1).copied().unwrap_or(0);
+                if c == 0 {
+                    return Err(VmError::NullPointer { pc });
                 }
-                let best = elems[best_idx];
-                let mut v = self.pq_elems(receiver);
-                v.remove(best_idx);
-                *self.pq_elems_mut(receiver, pc)? = v;
-                Ok(Outcome::ReturnObject(best))
+                let items = self.collection_elems_snapshot_mut(c).unwrap_or_default();
+                let changed = !items.is_empty();
+                self.pq_elems_mut(receiver, pc)?.extend(items);
+                Ok(Outcome::ReturnInt(changed as i32))
             }
+            "comparator" => Ok(Outcome::ReturnObject(self.pq_comparator(receiver))),
             "remove" => {
                 let x = args.get(1).copied().unwrap_or(0);
                 let mut v = self.pq_elems(receiver);
-                if let Some(i) = v.iter().position(|h| self.key_equals(*h, x)) {
+                if let Some(i) = v.iter().position(|h| self.key_equals_mut(*h, x, pc)) {
                     v.remove(i);
                     *self.pq_elems_mut(receiver, pc)? = v;
                     Ok(Outcome::ReturnInt(1))
@@ -5612,6 +6018,11 @@ impl Vm {
             "iterator" => {
                 let items = self.pq_elems(receiver);
                 Ok(Outcome::ReturnObject(self.new_iterator(items)))
+            }
+            "toArray" => {
+                let items = self.pq_elems(receiver);
+                let dst = if args.len() >= 2 { Some(args[1]) } else { None };
+                Ok(Outcome::ReturnObject(self.elems_to_array(&items, dst, pc)?))
             }
             _ => Err(VmError::NoSuchMethod(format!("PriorityQueue.{}", name))),
         }
@@ -5687,10 +6098,17 @@ impl Vm {
             }
             "freeMemory" => Ok(Outcome::ReturnWide(64 * 1024 * 1024)),
             "totalMemory" => Ok(Outcome::ReturnWide(256 * 1024 * 1024)),
-            "maxMemory" => Ok(Outcome::ReturnWide(i64::MAX)),
+            // Límite del montón de la app (dalvik.vm.heapgrowthlimit), el
+            // mismo que da getMemoryClass(): las cachés se calculan de aquí.
+            "maxMemory" => Ok(Outcome::ReturnWide(256 * 1024 * 1024)),
             "gc" | "runFinalization" => Ok(Outcome::ReturnVoid),
             "addShutdownHook" | "removeShutdownHook" => Ok(Outcome::ReturnVoid),
-            "availableProcessors" => Ok(Outcome::ReturnInt(1)),
+            // Real core count (M11: 8). Executors and kotlinx's
+            // CoroutineScheduler size their pools from it; 1 made every
+            // Dispatchers.Default/IO task queue behind the first one.
+            "availableProcessors" => Ok(Outcome::ReturnInt(
+                std::thread::available_parallelism().map(|n| n.get().min(64) as i32).unwrap_or(1),
+            )),
             "halt" | "exit" => {
                 let code = args.get(1).copied().unwrap_or(0) as i32;
                 Err(VmError::Exit(code))
@@ -5807,10 +6225,55 @@ impl Vm {
         match name {
             "countDown" => {
                 let obj = self.heap.get_mut((receiver-1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
-                if let ObjectKind::RustCountDownLatch(n) = &mut obj.kind { if *n > 0 { *n -= 1; } }
+                let mut opened = false;
+                if let ObjectKind::RustCountDownLatch(n) = &mut obj.kind {
+                    if *n > 0 { *n -= 1; opened = *n == 0; }
+                }
+                if opened {
+                    self.sched_notify(receiver, true);
+                }
                 Ok(Outcome::ReturnVoid)
             }
-            "await" => Ok(Outcome::ReturnVoid), // single-thread: no wait
+            "await" => {
+                // Real wait with threads on: block until the count reaches
+                // zero (WhatsApp's DecompressionAwareSoSource waits here
+                // for libraries still being decompressed by a worker).
+                let count = |vm: &Vm| match vm.object(receiver).map(|o| &o.kind) {
+                    Some(ObjectKind::RustCountDownLatch(n)) => *n,
+                    _ => 0,
+                };
+                let timed = args.len() >= 4;
+                let until = if timed {
+                    let lo = args.get(1).copied().unwrap_or(0);
+                    let hi = args.get(2).copied().unwrap_or(0);
+                    let unit = args.get(3).copied().unwrap_or(0);
+                    let nanos = match self.call_instance(unit, "toNanos", "(J)J", &[unit, lo, hi])? {
+                        Outcome::ReturnWide(v) => v.max(0) as u64,
+                        _ => 0,
+                    };
+                    Some(std::time::Instant::now() + std::time::Duration::from_nanos(nanos))
+                } else {
+                    None
+                };
+                self.check_interrupt()?;
+                if count(self) > 0 && self.threads_enabled() {
+                    if self.on_worker() {
+                        self.blocking_wait_on(receiver, until, |vm| count(vm) == 0 || vm.interrupt_pending());
+                    } else {
+                        // UI thread: run workers meanwhile; never hang the
+                        // app forever on a latch nobody will open.
+                        let cap = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        let limit = until.map(|t| t.min(cap)).unwrap_or(cap);
+                        self.ui_wait_for(Some(limit), |vm| count(vm) == 0 || vm.interrupt_pending());
+                    }
+                    if count(self) > 0 { self.check_interrupt()?; }
+                }
+                if timed {
+                    Ok(Outcome::ReturnInt((count(self) == 0) as i32))
+                } else {
+                    Ok(Outcome::ReturnVoid)
+                }
+            }
             "getCount" => {
                 let n = match self.object(receiver).map(|o| &o.kind) { Some(ObjectKind::RustCountDownLatch(n)) => *n, _ => 0 };
                 Ok(Outcome::ReturnWide(n as i64))
@@ -5825,6 +6288,38 @@ impl Vm {
         let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
         obj.kind = ObjectKind::RustBlockingQueue(Vec::new());
         Ok(Outcome::ReturnVoid)
+    }
+
+    /// LinkedBlockingDeque's blocking operations over its LinkedList
+    /// storage (unbounded: puts never block).
+    pub(super) fn native_blocking_deque_fn(&mut self, args: &[u32], name: &str, sig: &str, pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        if receiver == 0 {
+            return Err(VmError::NullPointer { pc });
+        }
+        let first = !name.ends_with("Last");
+        match name {
+            "put" | "putLast" | "putFirst" | "offer" | "offerLast" | "offerFirst" => {
+                let (add, add_sig) = if name.ends_with("First") { ("addFirst", "(Ljava/lang/Object;)V") } else { ("addLast", "(Ljava/lang/Object;)V") };
+                let x = args.get(1).copied().unwrap_or(0);
+                self.call_instance(receiver, add, add_sig, &[receiver, x])?;
+                self.wake_polls(receiver);
+                Ok(if name.starts_with("offer") { Outcome::ReturnInt(1) } else { Outcome::ReturnVoid })
+            }
+            _ => {
+                // take/takeFirst/takeLast, poll*/(J, TimeUnit)
+                let until = if sig.starts_with("(J") {
+                    let (lo, hi, unit) = (args.get(1).copied().unwrap_or(0), args.get(2).copied().unwrap_or(0), args.get(3).copied().unwrap_or(0));
+                    self.timeout_deadline(lo, hi, unit)
+                } else {
+                    None
+                };
+                self.interruptible_wait_on(receiver, until, |vm| matches!(
+                    vm.call_instance(receiver, "isEmpty", "()Z", &[receiver]), Ok(Outcome::ReturnInt(0))))?;
+                let poll = if first { "pollFirst" } else { "pollLast" };
+                self.call_instance(receiver, poll, "()Ljava/lang/Object;", &[receiver])
+            }
+        }
     }
 
     pub(super) fn native_bq_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
@@ -5845,20 +6340,50 @@ impl Vm {
                 if let ObjectKind::RustBlockingQueue(v) = &mut obj.kind { v.clear(); }
                 Ok(Outcome::ReturnVoid)
             }
-            "put" | "offer" => {
+            "contains" | "remove" if args.len() > 1 => {
+                let items = match self.object(receiver).map(|o| &o.kind) { Some(ObjectKind::RustBlockingQueue(v)) => v.clone(), _ => vec![] };
+                let hit = items.into_iter().find(|e| self.key_equals_mut(*e, args[1], pc));
+                if let (Some(e), "remove", Some(obj)) = (hit, name, self.heap.get_mut((receiver-1) as usize)) {
+                    if let ObjectKind::RustBlockingQueue(v) = &mut obj.kind {
+                        if let Some(i) = v.iter().position(|x| *x == e) { v.remove(i); }
+                    }
+                }
+                Ok(Outcome::ReturnInt(hit.is_some() as i32))
+            }
+            "remove" | "element" => match self.native_bq_fn(args, if name == "remove" { "poll" } else { "peek" }, pc)? {
+                Outcome::ReturnObject(0) => Err(VmError::NoSuchElement),
+                head => Ok(head),
+            },
+            "put" | "offer" | "add" => {
                 let x = args.get(1).copied().unwrap_or(0);
+                if x == 0 { return Err(VmError::NullPointer { pc }); }
                 let obj = self.heap.get_mut((receiver-1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
                 if let ObjectKind::RustBlockingQueue(v) = &mut obj.kind { v.push(x); }
-                if name == "offer" { Ok(Outcome::ReturnInt(1)) } else { Ok(Outcome::ReturnVoid) }
+                self.wake_polls(receiver);
+                if name != "put" { Ok(Outcome::ReturnInt(1)) } else { Ok(Outcome::ReturnVoid) }
             }
             "take" | "poll" => {
+                // take() and poll(timeout, unit) block until an element
+                // arrives from another thread (or the timeout passes).
+                let timed = args.len() >= 4;
+                if name == "take" || timed {
+                    let until = if timed {
+                        let (lo, hi, unit) = (args[1], args[2], args[3]);
+                        self.timeout_deadline(lo, hi, unit)
+                    } else {
+                        None
+                    };
+                    self.interruptible_wait_on(receiver, until, |vm| matches!(
+                        vm.object(receiver).map(|o| &o.kind),
+                        Some(ObjectKind::RustBlockingQueue(v)) if !v.is_empty()))?;
+                }
                 let obj = self.heap.get_mut((receiver-1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
                 let val = if let ObjectKind::RustBlockingQueue(v) = &mut obj.kind {
                     if v.is_empty() { None } else { Some(v.remove(0)) }
                 } else { None };
                 match val {
                     Some(v) => Ok(Outcome::ReturnObject(v)),
-                    None => if name == "poll" { Ok(Outcome::ReturnObject(0)) } else { Err(VmError::NoSuchElement) },
+                    None => if name == "poll" || timed { Ok(Outcome::ReturnObject(0)) } else { Err(VmError::NoSuchElement) },
                 }
             }
             "peek" => {
@@ -5879,34 +6404,344 @@ impl Vm {
         }
     }
 
-    pub(super) fn native_timeunit_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
-        let receiver = args.first().copied().unwrap_or(0);
-        if receiver == 0 { return Err(VmError::NullPointer { pc }); }
-        let factor: i64 = if name == "toMillis" {
-            // determine unit by enum name field
-            let nameh = self.field_read_word("Ljava/lang/Enum;", "name", "Ljava/lang/String;", receiver, pc).unwrap_or(0);
-            let uname = self.string_value(nameh).unwrap_or("").to_string();
-            match uname.as_str() {
-                "NANOSECONDS" => 0, // toMillis truncates, approx 0 for small; use /1_000_000
-                "MICROSECONDS" => 0,
-                "MILLISECONDS" => 1,
-                "SECONDS" => 1000,
-                "MINUTES" => 60_000,
-                "HOURS" => 3_600_000,
-                "DAYS" => 86_400_000,
-                _ => 1,
-            }
-        } else { 1 };
-        let dur = wide_arg(args, 1);
-        let res = if factor == 0 {
-            // nanos/micros -> millis
-            let unit_name = self.field_read_word("Ljava/lang/Enum;", "name", "Ljava/lang/String;", receiver, pc).unwrap_or(0);
-            let uname = self.string_value(unit_name).unwrap_or("").to_string();
-            if uname == "NANOSECONDS" { dur / 1_000_000 } else { dur / 1000 }
-        } else {
-            dur * factor
+    /// Executor/ExecutorService/ThreadPoolExecutor/FutureTask in
+    /// the cooperative single-thread model: execute/submit run
+    /// the task inline (declared, like Thread.start), Future.get
+    /// returns the real result. ES thumbnail loader creates a
+    /// ThreadPoolExecutor while binding RecyclerView rows.
+    /// ThreadPoolExecutor.execute with real threads: a FIFO queue per
+    /// executor drained by up to the pool's thread count of workers
+    /// (started on demand, ending when the queue is empty). Tasks run
+    /// off the caller's thread, as on Android; single-thread pools keep
+    /// submission order.
+    fn executor_enqueue(&mut self, exec: u32, task: u32) -> Result<(), VmError> {
+        let mut q = self.obj_field(exec, EXEC_STATE, "queue", "Ljava/util/ArrayList;");
+        if q == 0 {
+            q = self.alloc_object("Ljava/util/ArrayList;")?;
+            self.call_instance(q, "<init>", "()V", &[q])?;
+            self.set_obj_field(exec, EXEC_STATE, "queue", "Ljava/util/ArrayList;", q);
+        }
+        self.call_instance(q, "add", "(Ljava/lang/Object;)Z", &[q, task])?;
+        // Up to the pool's thread count (unset: 16) concurrent workers.
+        let cap = match self.obj_field(exec, EXEC_STATE, "threads", "I") {
+            0 => 16,
+            n => n,
         };
-        if name == "toMillis" { Ok(Outcome::ReturnWide(res)) } else { Ok(Outcome::ReturnVoid) }
+        let workers = self.obj_field(exec, EXEC_STATE, "workers", "I");
+        if crate::env_set!("A2_EXEC_TRACE") {
+            eprintln!("EXEC #{exec} {:?} task {:?} workers {workers}/{cap}", self.object_class(exec), self.object_class(task));
+        }
+        if workers < cap {
+            self.set_obj_field(exec, EXEC_STATE, "workers", "I", workers + 1);
+            let worker = self.alloc_object(EXEC_WORKER)?;
+            self.set_obj_field(worker, EXEC_WORKER, "executor", "Ljava/lang/Object;", exec);
+            // El hilo es de la app de la tarea, no de la que está delante.
+            let inner = self.obj_field(task, "Ljava/util/concurrent/FutureTask;", "task", "Ljava/lang/Object;");
+            if let Some(owner) = self.owner_of(&[inner, task, exec]) { self.stamp(worker, owner); }
+            let t = self.alloc_object("Ljava/lang/Thread;")?;
+            self.call_instance(t, "<init>", "(Ljava/lang/Runnable;)V", &[t, worker])?;
+            self.call_instance(t, "start", "()V", &[t])?;
+        }
+        Ok(())
+    }
+
+    /// Run a FutureTask's task once, storing its result or exception.
+    fn future_task_run(&mut self, ft: u32) -> Result<(), VmError> {
+        const FT: &str = "Ljava/util/concurrent/FutureTask;";
+        if self.obj_field(ft, FT, "done", "Z") != 0 {
+            return Ok(());
+        }
+        let task = self.obj_field(ft, FT, "task", "Ljava/lang/Object;");
+        self.set_obj_field(ft, FT, "done", "Z", 1);
+        if task == 0 {
+            return Ok(());
+        }
+        let callable = self.obj_field(ft, FT, "callable", "Z") != 0;
+        let r = if callable {
+            self.call_instance(task, "call", "()Ljava/lang/Object;", &[task])
+        } else {
+            self.call_instance(task, "run", "()V", &[task])
+        };
+        match r {
+            Ok(Outcome::ReturnObject(h)) if callable => self.set_obj_field(ft, FT, "result", "Ljava/lang/Object;", h),
+            Ok(_) => {}
+            Err(VmError::UncaughtException(ex)) => self.set_obj_field(ft, FT, "exception", "Ljava/lang/Throwable;", ex),
+            Err(e) => return Err(e),
+        }
+        // FutureTask.done() hook (overridden by subclasses).
+        if self.object_class(ft) != Some(FT) {
+            let _ = self.call_instance(ft, "done", "()V", &[ft]);
+        }
+        Ok(())
+    }
+
+    pub(super) fn native_executor_fn(
+        &mut self,
+        args: &[u32],
+        name: &str,
+        sig: &str,
+        pc: usize,
+    ) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        const FT: &str = "Ljava/util/concurrent/FutureTask;";
+        let is_future = self.class_assignable(self.object_class(receiver).unwrap_or(""), FT);
+        match name {
+            // FutureTask(Callable) / FutureTask(Runnable[, result]): keep
+            // the task; run() (or a get() before it) executes it once.
+            "<init>" if is_future && (sig.contains("Callable") || sig.starts_with("(Ljava/lang/Runnable;")) => {
+                self.stamp_owner(receiver);
+                let task = args.get(1).copied().unwrap_or(0);
+                if task == 0 {
+                    return Err(VmError::NullPointer { pc });
+                }
+                self.set_obj_field(receiver, FT, "task", "Ljava/lang/Object;", task);
+                self.set_obj_field(receiver, FT, "callable", "Z", sig.contains("Callable") as u32);
+                self.set_obj_field(receiver, FT, "result", "Ljava/lang/Object;", args.get(2).copied().unwrap_or(0));
+                Ok(Outcome::ReturnVoid)
+            }
+            "<init>" => {
+                self.stamp_owner(receiver);
+                // ThreadPoolExecutor(core, max, ...): with the usual
+                // unbounded queue only core threads ever run; core 0
+                // (cached pools) grows up to max.
+                // ScheduledThreadPoolExecutor(core).
+                if !is_future && sig.starts_with("(I") {
+                    let core = args.get(1).copied().unwrap_or(1) as i32;
+                    let max = if sig.starts_with("(II") { args.get(2).copied().unwrap_or(1) as i32 } else { core };
+                    // Threads beyond core only start when the queue refuses
+                    // work: a SynchronousQueue (or a bounded one) grows to
+                    // max; an unbounded LinkedBlockingQueue stays at core.
+                    let queue = if sig.starts_with("(IIJ") { args.get(6).copied().unwrap_or(0) } else { 0 };
+                    let unbounded = matches!(
+                        self.object_class(queue),
+                        Some("Ljava/util/concurrent/LinkedBlockingQueue;" | "Ljava/util/concurrent/LinkedBlockingDeque;"
+                            | "Ljava/util/concurrent/PriorityBlockingQueue;" | "Ljava/util/concurrent/DelayQueue;")
+                    );
+                    let n = if unbounded && core > 0 { core } else { core.max(max) };
+                    self.set_obj_field(receiver, EXEC_STATE, "threads", "I", n.clamp(1, 64) as u32);
+                }
+                Ok(Outcome::ReturnVoid)
+            }
+            "setCorePoolSize" | "setMaximumPoolSize" if !is_future => {
+                let n = (args.get(1).copied().unwrap_or(1) as i32).clamp(1, 64) as u32;
+                if name == "setCorePoolSize" || self.obj_field(receiver, EXEC_STATE, "threads", "I") == 0 {
+                    self.set_obj_field(receiver, EXEC_STATE, "threads", "I", n);
+                }
+                Ok(Outcome::ReturnVoid)
+            }
+            "run" if is_future => {
+                self.future_task_run(receiver)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "get" if is_future => {
+                self.future_task_run(receiver)?;
+                let ex = self.obj_field(receiver, FT, "exception", "Ljava/lang/Throwable;");
+                if ex != 0 {
+                    let ee = self.alloc_object("Ljava/util/concurrent/ExecutionException;")?;
+                    self.set_throwable_word(ee, "cause", "Ljava/lang/Throwable;", ex);
+                    return Err(VmError::UncaughtException(ee));
+                }
+                Ok(Outcome::ReturnObject(self.obj_field(receiver, FT, "result", "Ljava/lang/Object;")))
+            }
+            "isDone" if is_future => Ok(Outcome::ReturnInt(self.obj_field(receiver, FT, "done", "Z") as i32)),
+            // AbstractExecutorService.submit: wrap in a FutureTask and hand
+            // it to the subclass's execute(), as the JDK does.
+            "submit" if !self.object_class(receiver).is_some_and(|c| c.starts_with("Ljava/util/concurrent/")) => {
+                let task = args.get(1).copied().unwrap_or(0);
+                if task == 0 {
+                    return Err(VmError::NullPointer { pc });
+                }
+                // La subclase puede fabricar su propia tarea (newTaskFor).
+                let class = self.object_class(receiver).unwrap_or("").to_string();
+                let callable = sig.contains("Callable");
+                let make = if callable { "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;" }
+                    else { "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;" };
+                if self.find_method_declaring(&class, "newTaskFor", make)
+                    .is_some_and(|(_, m)| matches!(m.kind, MethodKind::Code { .. }))
+                {
+                    let mut call = vec![receiver, task];
+                    if !callable { call.push(args.get(2).copied().unwrap_or(0)); }
+                    let Outcome::ReturnObject(ft) = self.call_instance(receiver, "newTaskFor", make, &call)? else {
+                        return Err(VmError::NullPointer { pc });
+                    };
+                    self.call_instance(receiver, "execute", "(Ljava/lang/Runnable;)V", &[receiver, ft])?;
+                    return Ok(Outcome::ReturnObject(ft));
+                }
+                let ft = self.alloc_object(FT)?;
+                self.set_obj_field(ft, FT, "task", "Ljava/lang/Object;", task);
+                self.set_obj_field(ft, FT, "callable", "Z", callable as u32);
+                self.set_obj_field(ft, FT, "result", "Ljava/lang/Object;", args.get(2).copied().unwrap_or(0));
+                self.call_instance(receiver, "execute", "(Ljava/lang/Runnable;)V", &[receiver, ft])?;
+                Ok(Outcome::ReturnObject(ft))
+            }
+            // Pool worker (see executor_enqueue): drain the queue in order.
+            "run" if self.object_class(receiver) == Some(EXEC_WORKER) => {
+                let exec = self.obj_field(receiver, EXEC_WORKER, "executor", "Ljava/lang/Object;");
+                loop {
+                    let q = self.obj_field(exec, EXEC_STATE, "queue", "Ljava/util/ArrayList;");
+                    let empty = q == 0 || matches!(self.call_instance(q, "isEmpty", "()Z", &[q])?, Outcome::ReturnInt(1));
+                    if empty {
+                        let n = self.obj_field(exec, EXEC_STATE, "workers", "I");
+                        self.set_obj_field(exec, EXEC_STATE, "workers", "I", n.saturating_sub(1));
+                        return Ok(Outcome::ReturnVoid);
+                    }
+                    let task = match self.call_instance(q, "remove", "(I)Ljava/lang/Object;", &[q, 0])? {
+                        Outcome::ReturnObject(t) => t,
+                        _ => 0,
+                    };
+                    if task == 0 {
+                        continue;
+                    }
+                    let inner = self.obj_field(task, FT, "task", "Ljava/lang/Object;");
+                    match self.run_as_owner(&[inner, task], |vm| vm.call_instance(task, "run", "()V", &[task])) {
+                        Ok(_) => {}
+                        Err(VmError::UncaughtException(ex)) => {
+                            let d = self.describe_exception(ex);
+                            self.log_framework(format!("Executor: tarea lanzó {d}"));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            "execute" if self.threads_enabled() => {
+                let task = args.get(1).copied().unwrap_or(0);
+                if task == 0 {
+                    return Err(VmError::NullPointer { pc });
+                }
+                self.executor_enqueue(receiver, task)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "submit" if self.threads_enabled() && !is_future => {
+                let task = args.get(1).copied().unwrap_or(0);
+                if task == 0 {
+                    return Err(VmError::NullPointer { pc });
+                }
+                let ft = self.alloc_object(FT)?;
+                self.set_obj_field(ft, FT, "task", "Ljava/lang/Object;", task);
+                self.set_obj_field(ft, FT, "callable", "Z", sig.contains("Callable") as u32);
+                self.set_obj_field(ft, FT, "result", "Ljava/lang/Object;", args.get(2).copied().unwrap_or(0));
+                self.executor_enqueue(receiver, ft)?;
+                Ok(Outcome::ReturnObject(ft))
+            }
+            "execute" => {
+                let task = args.get(1).copied().unwrap_or(0);
+                if task != 0 {
+                    self.call_instance(task, "run", "()V", &[task])?;
+                }
+                Ok(Outcome::ReturnVoid)
+            }
+            "submit" => {
+                let task = args.get(1).copied().unwrap_or(0);
+                let mut result = 0u32;
+                if task != 0 {
+                    if sig.contains("Callable") {
+                        result = match self.call_instance(task, "call", "()Ljava/lang/Object;", &[task])? {
+                            Outcome::ReturnObject(h) => h,
+                            Outcome::ReturnInt(v) => v as u32,
+                            _ => 0,
+                        };
+                    } else {
+                        self.call_instance(task, "run", "()V", &[task])?;
+                        result = args.get(2).copied().unwrap_or(0);
+                    }
+                }
+                let future = self.alloc_object("Ljava/util/concurrent/FutureTask;")?;
+                self.set_obj_field(future, "Ljava/util/concurrent/FutureTask;", "result", "Ljava/lang/Object;", result);
+                self.set_obj_field(future, "Ljava/util/concurrent/FutureTask;", "done", "Z", 1);
+                Ok(Outcome::ReturnObject(future))
+            }
+            "get" => {
+                let result = self.obj_field(receiver, "Ljava/util/concurrent/FutureTask;", "result", "Ljava/lang/Object;");
+                Ok(Outcome::ReturnObject(result))
+            }
+            "isDone" => Ok(Outcome::ReturnInt(1)),
+            "isCancelled" | "isShutdown" | "isTerminated" => Ok(Outcome::ReturnInt(0)),
+            "cancel" => Ok(Outcome::ReturnInt(0)),
+            "shutdown" | "shutdownNow" | "run" => Ok(Outcome::ReturnVoid),
+            "awaitTermination" => Ok(Outcome::ReturnInt(1)),
+            "newFixedThreadPool" | "newCachedThreadPool" | "newSingleThreadExecutor"
+            | "newScheduledThreadPool" | "newSingleThreadScheduledExecutor" => {
+                let pool = self.alloc_object("Ljava/util/concurrent/ThreadPoolExecutor;")?;
+                let threads = match name {
+                    "newSingleThreadExecutor" | "newSingleThreadScheduledExecutor" => 1,
+                    "newCachedThreadPool" => 64,
+                    _ => args.first().copied().unwrap_or(1).clamp(1, 64),
+                };
+                self.set_obj_field(pool, EXEC_STATE, "threads", "I", threads);
+                Ok(Outcome::ReturnObject(pool))
+            }
+            "defaultThreadFactory" => {
+                let factory = self.alloc_object("Ljava/util/concurrent/Executors$DefaultThreadFactory;")?;
+                Ok(Outcome::ReturnObject(factory))
+            }
+            "newThread" => {
+                let task = args.get(1).copied().unwrap_or(0);
+                let thread = self.alloc_object("Ljava/lang/Thread;")?;
+                self.call_instance(thread, "<init>", "(Ljava/lang/Runnable;)V", &[thread, task])?;
+                Ok(Outcome::ReturnObject(thread))
+            }
+            _ => Err(VmError::NoSuchMethod(format!("Executor.{name}{sig}"))),
+        }
+    }
+
+    pub(super) fn native_timeunit_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
+        fn nanos_per(vm: &Vm, handle: u32, pc: usize) -> i128 {
+            let nameh = vm.field_read_word("Ljava/lang/Enum;", "name", "Ljava/lang/String;", handle, pc).unwrap_or(0);
+            match vm.string_value(nameh).unwrap_or("") {
+                "NANOSECONDS" => 1,
+                "MICROSECONDS" => 1_000,
+                "MILLISECONDS" => 1_000_000,
+                "SECONDS" => 1_000_000_000,
+                "MINUTES" => 60_000_000_000,
+                "HOURS" => 3_600_000_000_000,
+                "DAYS" => 86_400_000_000_000,
+                _ => 1_000_000,
+            }
+        }
+        const UNITS: [&str; 7] = ["NANOSECONDS", "MICROSECONDS", "MILLISECONDS", "SECONDS", "MINUTES", "HOURS", "DAYS"];
+        let unit_handle = |vm: &Vm, uname: &str| vm.statics.get(&(
+            "Ljava/util/concurrent/TimeUnit;".to_string(), uname.to_string(),
+            "Ljava/util/concurrent/TimeUnit;".to_string(),
+        )).copied().unwrap_or(0);
+        match name {
+            "values" => {
+                let arr = self.alloc_array("[Ljava/util/concurrent/TimeUnit;", UNITS.len())?;
+                for (i, u) in UNITS.iter().enumerate() {
+                    let h = unit_handle(self, u);
+                    self.array_set_at(arr, i, h as u64)?;
+                }
+                Ok(Outcome::ReturnObject(arr))
+            }
+            "valueOf" => {
+                let target = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
+                Ok(Outcome::ReturnObject(unit_handle(self, &target)))
+            }
+            "convert" => {
+                let receiver = args.first().copied().unwrap_or(0);
+                if receiver == 0 { return Err(VmError::NullPointer { pc }); }
+                let dur = wide_arg(args, 1) as i128;
+                let src = args.get(3).copied().unwrap_or(0);
+                let v = dur * nanos_per(self, src, pc) / nanos_per(self, receiver, pc);
+                Ok(Outcome::ReturnWide(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64))
+            }
+            _ => {
+                let receiver = args.first().copied().unwrap_or(0);
+                if receiver == 0 { return Err(VmError::NullPointer { pc }); }
+                let target_nanos: i128 = match name {
+                    "toNanos" => 1,
+                    "toMicros" => 1_000,
+                    "toMillis" => 1_000_000,
+                    "toSeconds" => 1_000_000_000,
+                    "toMinutes" => 60_000_000_000,
+                    "toHours" => 3_600_000_000_000,
+                    "toDays" => 86_400_000_000_000,
+                    _ => return Err(VmError::NoSuchMethod(format!("TimeUnit.{name}"))),
+                };
+                let dur = wide_arg(args, 1) as i128;
+                let v = dur * nanos_per(self, receiver, pc) / target_nanos;
+                Ok(Outcome::ReturnWide(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64))
+            }
+        }
     }
 
     fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -6165,7 +7000,7 @@ impl Vm {
                 }
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDate;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDate(Self::days_from_civil(y, m, d)),
                     marked: false,
                 });
@@ -6174,7 +7009,7 @@ impl Vm {
             "ofEpochDay" => {
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDate;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDate(wide_arg(args, 1)),
                     marked: false,
                 });
@@ -6218,7 +7053,7 @@ impl Vm {
                 };
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDate;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDate(new_ed),
                     marked: false,
                 });
@@ -6272,7 +7107,7 @@ impl Vm {
                 };
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDateTime;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDateTime(ed(recv)?, tn),
                     marked: false,
                 });
@@ -6294,7 +7129,7 @@ impl Vm {
                 let nd = nd.min(Self::month_len(ny, nm));
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDate;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDate(Self::days_from_civil(ny, nm, nd)),
                     marked: false,
                 });
@@ -6315,7 +7150,7 @@ impl Vm {
                 let new_ed = base + sign * pd as i64;
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDate;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDate(new_ed),
                     marked: false,
                 });
@@ -6327,7 +7162,7 @@ impl Vm {
                 let h = Self::days_from_civil(y, m, d);
                 Ok(Outcome::ReturnObject(self.push_object(Object {
                     class: "Ljava/time/LocalDate;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDate(h),
                     marked: false,
                 })))
@@ -6336,7 +7171,7 @@ impl Vm {
                 let e = ed(recv)?;
                 Ok(Outcome::ReturnObject(self.push_object(Object {
                     class: "Ljava/time/LocalDateTime;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDateTime(e, 0),
                     marked: false,
                 })))
@@ -6375,7 +7210,7 @@ impl Vm {
                 let n = ((h * 3600 + mi * 60 + s) * 1_000_000_000) + nano;
                 let obj = self.push_object(Object {
                     class: "Ljava/time/LocalTime;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalTime(n),
                     marked: false,
                 });
@@ -6403,7 +7238,7 @@ impl Vm {
                 let newn = (cur + delta * secs).rem_euclid(86_400_000_000_000);
                 let obj = self.push_object(Object {
                     class: "Ljava/time/LocalTime;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalTime(newn),
                     marked: false,
                 });
@@ -6455,7 +7290,7 @@ impl Vm {
                 };
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDateTime;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDateTime(ed, nod(recv)?),
                     marked: false,
                 });
@@ -6467,7 +7302,7 @@ impl Vm {
                 let n = ((h * 3600 + mi * 60 + s) * 1_000_000_000) + nano;
                 Ok(Outcome::ReturnObject(self.push_object(Object {
                     class: "Ljava/time/LocalTime;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalTime(n),
                     marked: false,
                 })))
@@ -6492,6 +7327,19 @@ impl Vm {
             }
         };
         match name {
+            "now" => {
+                // Wall clock (System.currentTimeMillis's source), ns precision.
+                let d = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let obj = self.push_object(Object {
+                    class: "Ljava/time/Instant;".into(),
+                    fields: Default::default(),
+                    kind: ObjectKind::RustInstant(d.as_secs() as i64, d.subsec_nanos() as i32),
+                    marked: false,
+                });
+                Ok(Outcome::ReturnObject(obj))
+            }
             "ofEpochSecond" => {
                 let s = wide_arg(args, 1);
                 let n = if sig.starts_with("(JI") {
@@ -6506,7 +7354,7 @@ impl Vm {
                 );
                 let obj = self.push_object(Object {
                     class: "Ljava/time/Instant;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustInstant(norm.0, norm.1),
                     marked: false,
                 });
@@ -6518,7 +7366,7 @@ impl Vm {
                 let n = (m.rem_euclid(1000) * 1_000_000) as i32;
                 let obj = self.push_object(Object {
                     class: "Ljava/time/Instant;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustInstant(s, n),
                     marked: false,
                 });
@@ -6543,7 +7391,7 @@ impl Vm {
                 };
                 let obj = self.push_object(Object {
                     class: "Ljava/time/Instant;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustInstant(ns, nn),
                     marked: false,
                 });
@@ -6611,7 +7459,7 @@ impl Vm {
                 let secs = Self::days_from_civil(y, m, d) * 86_400 + h * 3_600 + mi * 60 + s;
                 Ok(Outcome::ReturnObject(self.push_object(Object {
                     class: "Ljava/time/Instant;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustInstant(secs, nano as i32),
                     marked: false,
                 })))
@@ -6654,7 +7502,7 @@ impl Vm {
             };
             v.push_object(Object {
                 class: "Ljava/time/Duration;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::RustDuration(ns, nn),
                 marked: false,
             })
@@ -6668,6 +7516,10 @@ impl Vm {
                     0
                 };
                 Ok(Outcome::ReturnObject(mk(&mut *self, s, n)))
+            }
+            "ofMinutes" | "ofHours" | "ofDays" => {
+                let unit = match name { "ofMinutes" => 60, "ofHours" => 3600, _ => 86_400 };
+                Ok(Outcome::ReturnObject(mk(&mut *self, wide_arg(args, 1).saturating_mul(unit), 0)))
             }
             "ofMillis" => {
                 let m = wide_arg(args, 1);
@@ -6771,7 +7623,7 @@ impl Vm {
                 let n = total.rem_euclid(1_000_000_000) as i32;
                 Ok(Outcome::ReturnObject(self.push_object(Object {
                     class: "Ljava/time/Duration;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustDuration(s, n),
                     marked: false,
                 })))
@@ -6783,7 +7635,7 @@ impl Vm {
                 let n2 = total.rem_euclid(1_000_000_000) as i32;
                 Ok(Outcome::ReturnObject(self.push_object(Object {
                     class: "Ljava/time/Duration;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustDuration(s2, n2),
                     marked: false,
                 })))
@@ -6809,7 +7661,7 @@ impl Vm {
         let mk = |v: &mut Vm, y: i32, mo: i32, d: i32| -> u32 {
             v.push_object(Object {
                 class: "Ljava/time/Period;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::RustPeriod(y, mo, d),
                 marked: false,
             })
@@ -6890,7 +7742,7 @@ impl Vm {
                 }
                 Ok(Outcome::ReturnObject(self.push_object(Object {
                     class: "Ljava/time/Period;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustPeriod(d.years as i32, d.months as i32, d.days as i32),
                     marked: false,
                 })))
@@ -6916,7 +7768,7 @@ impl Vm {
         let mk = |v: &mut Vm, e: i64, n: i64| -> u32 {
             v.push_object(Object {
                 class: "Ljava/time/LocalDateTime;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::RustLocalDateTime(e, n),
                 marked: false,
             })
@@ -7022,7 +7874,7 @@ impl Vm {
                 let (e, _) = ed(&*self, recv)?;
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalDate;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalDate(e),
                     marked: false,
                 });
@@ -7032,7 +7884,7 @@ impl Vm {
                 let (_, n) = ed(&*self, recv)?;
                 let h = self.push_object(Object {
                     class: "Ljava/time/LocalTime;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLocalTime(n),
                     marked: false,
                 });
@@ -7078,7 +7930,7 @@ impl Vm {
             "Ljava/time/LocalTime;" => matches!(name, "of" | "ofNanoOfDay" | "parse"),
             "Ljava/time/LocalDateTime;" => name == "of" || name == "parse",
             "Ljava/time/Instant;" => matches!(name, "ofEpochSecond" | "ofEpochMilli" | "parse"),
-            "Ljava/time/Duration;" => matches!(name, "ofSeconds" | "ofMillis" | "ofNanos" | "parse"),
+            "Ljava/time/Duration;" => matches!(name, "ofSeconds" | "ofMillis" | "ofMinutes" | "ofHours" | "ofDays" | "ofNanos" | "parse"),
             "Ljava/time/Period;" => name == "of" || name == "parse",
             _ => false,
         }
@@ -7201,6 +8053,471 @@ impl Vm {
         }
     }
 
+
+    /// sun.misc.Unsafe over the real object model: field offsets are
+    /// registry indices (+1, times UNSAFE_STEP) into `unsafe_offsets` holding the actual
+    /// (declaring, name, type) key, so CAS/volatile reads and writes hit
+    /// the same slot iget/iput use. Array offsets use base 16 + index*scale.
+    /// Reads (or writes) `width` bytes at byte offset `at` of an array
+    /// whose elements take `unit` bytes.
+    fn unsafe_array(&mut self, arr: u32, at: i64, unit: usize, width: usize, put: Option<u64>) -> Result<u64, VmError> {
+        let len = self.array_len(arr).unwrap_or(0);
+        if at < 0 || at as usize + width > len * unit {
+            return Err(VmError::IllegalArgument(format!("Unsafe: {width} bytes en {at} fuera de un array de {}", len * unit)));
+        }
+        let at = at as usize;
+        if unit == width && at % unit == 0 {
+            return match put {
+                Some(v) => self.array_set_at(arr, at / unit, v).map(|_| 0),
+                None => Ok(self.array_get_at(arr, at / unit).unwrap_or(0)),
+            };
+        }
+        let mut out = 0u64;
+        for k in 0..width {
+            let (index, shift) = ((at + k) / unit, (at + k) % unit * 8);
+            let old = self.array_get_at(arr, index).unwrap_or(0);
+            match put {
+                Some(v) => {
+                    let byte = (v >> (k * 8)) & 0xff;
+                    self.array_set_at(arr, index, (old & !(0xffu64 << shift)) | byte << shift)?;
+                }
+                None => out |= ((old >> shift) & 0xff) << (k * 8),
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn native_unsafe_fn(&mut self, args: &[u32], _sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
+        // (target, offset) -> current word; arrays decode by index.
+        fn read(vm: &Vm, target: u32, offset: i64, pc: usize) -> Result<u32, VmError> {
+            if let Some(ObjectKind::Array { elem_type, .. }) = vm.object(target).map(|o| &o.kind) {
+                let scale: i64 = match elem_type.as_str() { "J" | "D" => 8, "B" | "Z" => 1, "C" | "S" => 2, _ => 4 };
+                let idx = ((offset - 16) / scale).max(0) as usize;
+                return Ok(vm.array_get_at(target, idx).unwrap_or(0) as u32);
+            }
+            let key = vm.unsafe_field(offset)
+                .ok_or(VmError::BadHandle { handle: target, pc })?;
+            vm.field_read_word(&key.0, &key.1, &key.2, target, pc)
+        }
+        fn write(vm: &mut Vm, target: u32, offset: i64, word: u32, pc: usize) -> Result<(), VmError> {
+            if let Some(ObjectKind::Array { elem_type, .. }) = vm.object(target).map(|o| &o.kind) {
+                let scale: i64 = match elem_type.as_str() { "J" | "D" => 8, "B" | "Z" => 1, "C" | "S" => 2, _ => 4 };
+                let idx = ((offset - 16) / scale).max(0) as usize;
+                return vm.array_set_at(target, idx, word as u64);
+            }
+            let key = vm.unsafe_field(offset)
+                .ok_or(VmError::BadHandle { handle: target, pc })?;
+            vm.field_write_word(&key.0, &key.1, &key.2, target, word, pc)
+        }
+        // Typed access. On arrays the access width may differ from the
+        // element width (a long over a byte[]), little endian.
+        let access = match name.trim_start_matches("get").trim_start_matches("put").trim_start_matches("Ordered").trim_end_matches("Volatile") {
+            "Boolean" => Some("Z"), "Byte" => Some("B"), "Short" => Some("S"), "Char" => Some("C"),
+            "Int" => Some("I"), "Float" => Some("F"), "Long" => Some("J"), "Double" => Some("D"),
+            _ => None,
+        };
+        if let Some(ty) = access {
+            let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+            let wide = matches!(ty, "J" | "D");
+            let array = match self.object(t).map(|o| &o.kind) {
+                Some(ObjectKind::Array { elem_type, .. }) => Some(unsafe_width(elem_type)),
+                _ => None,
+            };
+            let put = name.starts_with("put");
+            let value = match (put, wide) {
+                (false, _) => 0,
+                (true, true) => wide_arg(args, 4) as u64,
+                (true, false) => args.get(4).copied().unwrap_or(0) as u64,
+            };
+            let raw = if let Some(unit) = array {
+                self.unsafe_array(t, off - 16, unit, unsafe_width(ty), put.then_some(value))?
+            } else {
+                let key = self.unsafe_field(off)
+                    .ok_or(VmError::BadHandle { handle: t, pc })?;
+                match (put, wide) {
+                    (false, false) => self.field_read_word(&key.0, &key.1, &key.2, t, pc)? as u64,
+                    (false, true) => self.field_read_wide(&key.0, &key.1, &key.2, t, pc)? as u64,
+                    (true, false) => { self.field_write_word(&key.0, &key.1, &key.2, t, value as u32, pc)?; 0 }
+                    (true, true) => { self.field_write_wide(&key.0, &key.1, &key.2, t, value as i64, pc)?; 0 }
+                }
+            };
+            return Ok(match ty {
+                _ if put => Outcome::ReturnVoid,
+                "J" | "D" => Outcome::ReturnWide(raw as i64),
+                "Z" => Outcome::ReturnInt((raw as u8 != 0) as i32),
+                "B" => Outcome::ReturnInt(raw as i8 as i32),
+                "S" => Outcome::ReturnInt(raw as i16 as i32),
+                "C" => Outcome::ReturnInt(raw as u16 as i32),
+                _ => Outcome::ReturnInt(raw as i32),
+            });
+        }
+        match name {
+            "<init>" | "fullFence" | "loadFence" | "storeFence" => Ok(Outcome::ReturnVoid),
+            "getUnsafe" => Ok(Outcome::ReturnObject(self.statics.get(&(
+                "Lsun/misc/Unsafe;".to_string(), "theUnsafe".to_string(), "Lsun/misc/Unsafe;".to_string(),
+            )).copied().unwrap_or(0))),
+            "objectFieldOffset" | "staticFieldOffset" => {
+                let field = args.get(1).copied().unwrap_or(0);
+                let key = match self.object(field).map(|o| &o.kind) {
+                    Some(ObjectKind::RustReflectField { class_desc, name: n, type_desc }) =>
+                        (class_desc.clone(), n.clone(), type_desc.clone()),
+                    _ => return Err(VmError::BadHandle { handle: field, pc }),
+                };
+                if let Some(i) = self.unsafe_offsets.iter().position(|k| *k == key) {
+                    return Ok(Outcome::ReturnWide((i as i64 + 1) * UNSAFE_STEP));
+                }
+                self.ensure_statics(&key.0); self.unsafe_offsets.push(key);
+                Ok(Outcome::ReturnWide(self.unsafe_offsets.len() as i64 * UNSAFE_STEP))
+            }
+            "staticFieldBase" => {
+                let field = args.get(1).copied().unwrap_or(0);
+                let declaring = match self.object(field).map(|o| &o.kind) {
+                    Some(ObjectKind::RustReflectField { class_desc, .. }) => class_desc.clone(),
+                    _ => return Err(VmError::BadHandle { handle: field, pc }),
+                };
+                Ok(Outcome::ReturnObject(self.class_object_for(&declaring)?))
+            }
+            "arrayBaseOffset" => Ok(Outcome::ReturnInt(16)),
+            "arrayIndexScale" => {
+                let cls = args.get(1).copied().unwrap_or(0);
+                let desc = match self.object(cls).map(|o| &o.kind) {
+                    Some(ObjectKind::ClassObject(d)) => d.clone(),
+                    _ => String::new(),
+                };
+                let elem = desc.strip_prefix('[').unwrap_or(&desc);
+                Ok(Outcome::ReturnInt(match elem { "J" | "D" => 8, "B" | "Z" => 1, "C" | "S" => 2, _ => 4 }))
+            }
+            "allocateInstance" => {
+                let cls = args.get(1).copied().unwrap_or(0);
+                let desc = match self.object(cls).map(|o| &o.kind) {
+                    Some(ObjectKind::ClassObject(d)) => d.clone(),
+                    _ => return Err(VmError::BadHandle { handle: cls, pc }),
+                };
+                Ok(Outcome::ReturnObject(self.alloc_object(&desc)?))
+            }
+            "getObjectVolatile" | "getObject" => {
+                let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+                Ok(Outcome::ReturnObject(read(self, t, off, pc)?))
+            }
+            "putObjectVolatile" | "putObject" => {
+                let (t, off, v) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2), args.get(4).copied().unwrap_or(0));
+                write(self, t, off, v, pc)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            // Atomic read-modify-write (JDK 8 Unsafe, used by kotlinx
+            // atomicfu and java.util.concurrent). The VM runs one Java
+            // thread at a time (GIL), so read+write here is atomic.
+            "getAndSetObject" | "getAndSetInt" | "getAndAddInt" => {
+                let (t, off, v) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2), args.get(4).copied().unwrap_or(0));
+                let old = read(self, t, off, pc)?;
+                let new = if name == "getAndAddInt" { (old as i32).wrapping_add(v as i32) as u32 } else { v };
+                write(self, t, off, new, pc)?;
+                Ok(if name == "getAndSetObject" { Outcome::ReturnObject(old) } else { Outcome::ReturnInt(old as i32) })
+            }
+            "getAndSetLong" | "getAndAddLong" => {
+                let (t, off, v) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2), wide_arg(args, 4));
+                let key = self.unsafe_field(off)
+                    .ok_or(VmError::BadHandle { handle: t, pc })?;
+                let old = self.field_read_wide(&key.0, &key.1, &key.2, t, pc)?;
+                let new = if name == "getAndAddLong" { old.wrapping_add(v) } else { v };
+                self.field_write_wide(&key.0, &key.1, &key.2, t, new, pc)?;
+                Ok(Outcome::ReturnWide(old))
+            }
+            "getInt" => {
+                let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+                Ok(Outcome::ReturnInt(read(self, t, off, pc)? as i32))
+            }
+            "putInt" | "putOrderedInt" | "putOrderedObject" => {
+                let (t, off, v) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2), args.get(4).copied().unwrap_or(0));
+                write(self, t, off, v, pc)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "getLong" | "putLong" | "putOrderedLong" => {
+                let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+                let key = self.unsafe_field(off)
+                    .ok_or(VmError::BadHandle { handle: t, pc })?;
+                if name == "getLong" {
+                    Ok(Outcome::ReturnWide(self.field_read_wide(&key.0, &key.1, &key.2, t, pc)?))
+                } else {
+                    self.field_write_wide(&key.0, &key.1, &key.2, t, wide_arg(args, 4), pc)?;
+                    Ok(Outcome::ReturnVoid)
+                }
+            }
+            "getIntVolatile" | "getBooleanVolatile" => {
+                let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+                Ok(Outcome::ReturnInt(read(self, t, off, pc)? as i32))
+            }
+            "putIntVolatile" | "putBooleanVolatile" => {
+                let (t, off, v) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2), args.get(4).copied().unwrap_or(0));
+                write(self, t, off, v, pc)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "getLongVolatile" => {
+                let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+                let key = self.unsafe_field(off)
+                    .ok_or(VmError::BadHandle { handle: t, pc })?;
+                Ok(Outcome::ReturnWide(self.field_read_wide(&key.0, &key.1, &key.2, t, pc)?))
+            }
+            "putLongVolatile" => {
+                let (t, off, v) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2), wide_arg(args, 4));
+                let key = self.unsafe_field(off)
+                    .ok_or(VmError::BadHandle { handle: t, pc })?;
+                self.field_write_wide(&key.0, &key.1, &key.2, t, v, pc)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "compareAndSwapObject" | "compareAndSwapInt" => {
+                let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+                let (expect, update) = (args.get(4).copied().unwrap_or(0), args.get(5).copied().unwrap_or(0));
+                if read(self, t, off, pc)? == expect {
+                    write(self, t, off, update, pc)?;
+                    Ok(Outcome::ReturnInt(1))
+                } else {
+                    Ok(Outcome::ReturnInt(0))
+                }
+            }
+            "compareAndSwapLong" => {
+                let (t, off) = (args.get(1).copied().unwrap_or(0), wide_arg(args, 2));
+                let (expect, update) = (wide_arg(args, 4), wide_arg(args, 6));
+                let key = self.unsafe_field(off)
+                    .ok_or(VmError::BadHandle { handle: t, pc })?;
+                if self.field_read_wide(&key.0, &key.1, &key.2, t, pc)? == expect {
+                    self.field_write_wide(&key.0, &key.1, &key.2, t, update, pc)?;
+                    Ok(Outcome::ReturnInt(1))
+                } else {
+                    Ok(Outcome::ReturnInt(0))
+                }
+            }
+            _ => Err(VmError::NoSuchMethod(format!("Unsafe.{name}"))),
+        }
+    }
+
+
+    pub(super) fn native_atomic_ref_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        let key = ("Ljava/util/concurrent/atomic/AtomicReference;".to_string(), "value".to_string(), "Ljava/lang/Object;".to_string());
+        let cur = self.object(receiver).and_then(|o| o.fields.get(&key)).copied().unwrap_or(0);
+        let mut set = |vm: &mut Vm, v: u32| -> Result<(), VmError> {
+            let obj = vm.heap.get_mut(receiver.wrapping_sub(1) as usize)
+                .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+            obj.fields.insert(key.clone(), v);
+            Ok(())
+        };
+        match name {
+            "<init>" => { set(self, args.get(1).copied().unwrap_or(0))?; Ok(Outcome::ReturnVoid) }
+            "get" => Ok(Outcome::ReturnObject(cur)),
+            "set" | "lazySet" => { set(self, args.get(1).copied().unwrap_or(0))?; Ok(Outcome::ReturnVoid) }
+            "getAndSet" => { set(self, args.get(1).copied().unwrap_or(0))?; Ok(Outcome::ReturnObject(cur)) }
+            "compareAndSet" | "weakCompareAndSet" => {
+                if cur == args.get(1).copied().unwrap_or(0) {
+                    set(self, args.get(2).copied().unwrap_or(0))?;
+                    Ok(Outcome::ReturnInt(1))
+                } else { Ok(Outcome::ReturnInt(0)) }
+            }
+            "toString" => {
+                let h = self.alloc_string(&format!("AtomicReference({cur})"));
+                Ok(Outcome::ReturnObject(h))
+            }
+            _ => Err(VmError::NoSuchMethod(format!("AtomicReference.{name}"))),
+        }
+    }
+
+    /// `AtomicMarkableReference` y `AtomicStampedReference`: una referencia
+    /// con su marca (o sello), que cambian a la vez.
+    pub(super) fn native_atomic_pair_fn(&mut self, args: &[u32], name: &str) -> Result<Outcome, VmError> {
+        const C: &str = "Ljava/util/concurrent/atomic/AtomicMarkableReference;";
+        const O: &str = "Ljava/lang/Object;";
+        let a = |i: usize| args.get(i).copied().unwrap_or(0);
+        let me = a(0);
+        let (r, m) = (self.obj_field(me, C, "a2:ref", O), self.obj_field(me, C, "a2:mark", "I"));
+        let (new, done) = match name {
+            "<init>" | "set" => (Some((a(1), a(2))), Outcome::ReturnVoid),
+            "getReference" => (None, Outcome::ReturnObject(r)),
+            "isMarked" | "getStamp" => (None, Outcome::ReturnInt(m as i32)),
+            "get" => {
+                self.array_set_at(a(1), 0, m as u64)?;
+                (None, Outcome::ReturnObject(r))
+            }
+            "compareAndSet" | "weakCompareAndSet" => {
+                let ok = r == a(1) && m == a(3);
+                (ok.then(|| (a(2), a(4))), Outcome::ReturnInt(ok as i32))
+            }
+            "attemptMark" | "attemptStamp" => {
+                let ok = r == a(1);
+                (ok.then(|| (r, a(2))), Outcome::ReturnInt(ok as i32))
+            }
+            _ => return Err(VmError::NoSuchMethod(format!("AtomicMarkableReference.{name}"))),
+        };
+        if let Some((r, m)) = new {
+            self.set_obj_field(me, C, "a2:ref", O, r);
+            self.set_obj_field(me, C, "a2:mark", "I", m);
+        }
+        Ok(done)
+    }
+
+    pub(super) fn native_atomic_array_fn(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        match name {
+            "<init>" => {
+                let len = args.get(1).copied().unwrap_or(0) as usize;
+                let class = self.object(receiver).map(|o| o.class.clone()).unwrap_or_default();
+                let elem = if class.contains("Integer") { "I" } else if class.contains("Long") { "J" } else { "Ljava/lang/Object;" };
+                let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize)
+                    .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+                obj.kind = ObjectKind::Array { elem_type: elem.to_string(), elems: crate::elems::Elems::new(elem, len) };
+                Ok(Outcome::ReturnVoid)
+            }
+            "length" => Ok(Outcome::ReturnInt(self.array_len(receiver).unwrap_or(0) as i32)),
+            "get" => {
+                let v = self.array_get_at(receiver, args.get(1).copied().unwrap_or(0) as usize).unwrap_or(0);
+                Ok(if sig.ends_with(")J") { Outcome::ReturnWide(v as i64) }
+                   else if sig.ends_with(")I") { Outcome::ReturnInt(v as i32) }
+                   else { Outcome::ReturnObject(v as u32) })
+            }
+            "set" | "lazySet" => {
+                let idx = args.get(1).copied().unwrap_or(0) as usize;
+                let v = if sig.contains("IJ") { wide_arg(args, 2) as u64 } else { args.get(2).copied().unwrap_or(0) as u64 };
+                self.array_set_at(receiver, idx, v)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "getAndSet" => {
+                let idx = args.get(1).copied().unwrap_or(0) as usize;
+                let old = self.array_get_at(receiver, idx).unwrap_or(0);
+                let v = if sig.contains("IJ") { wide_arg(args, 2) as u64 } else { args.get(2).copied().unwrap_or(0) as u64 };
+                self.array_set_at(receiver, idx, v)?;
+                Ok(if sig.ends_with(")J") { Outcome::ReturnWide(old as i64) }
+                   else if sig.ends_with(")I") { Outcome::ReturnInt(old as i32) }
+                   else { Outcome::ReturnObject(old as u32) })
+            }
+            "compareAndSet" => {
+                let idx = args.get(1).copied().unwrap_or(0) as usize;
+                let old = self.array_get_at(receiver, idx).unwrap_or(0);
+                let (expect, update) = if sig.contains("IJJ") {
+                    (wide_arg(args, 2) as u64, wide_arg(args, 4) as u64)
+                } else {
+                    (args.get(2).copied().unwrap_or(0) as u64, args.get(3).copied().unwrap_or(0) as u64)
+                };
+                if old == expect {
+                    self.array_set_at(receiver, idx, update)?;
+                    Ok(Outcome::ReturnInt(1))
+                } else { Ok(Outcome::ReturnInt(0)) }
+            }
+            "getAndIncrement" | "incrementAndGet" | "getAndAdd" | "addAndGet" => {
+                let idx = args.get(1).copied().unwrap_or(0) as usize;
+                let old = self.array_get_at(receiver, idx).unwrap_or(0) as i32;
+                let d = if name.to_lowercase().contains("add") { args.get(2).copied().unwrap_or(0) as i32 } else { 1 };
+                self.array_set_at(receiver, idx, (old + d) as u32 as u64)?;
+                Ok(Outcome::ReturnInt(if name.starts_with("get") { old } else { old + d }))
+            }
+            _ => Err(VmError::NoSuchMethod(format!("AtomicArray.{name}"))),
+        }
+    }
+
+
+    pub(super) fn native_atomic_updater_fn(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
+        if name == "newUpdater" {
+            // static: (Class, String) or (Class, Class, String)
+            let cls = args.first().copied().unwrap_or(0);
+            let desc = match self.object(cls).map(|o| &o.kind) {
+                Some(ObjectKind::ClassObject(d)) => d.clone(),
+                _ => return Err(VmError::BadHandle { handle: cls, pc }),
+            };
+            let fname_h = if sig.contains("Class;Ljava/lang/Class;") { args.get(2) } else { args.get(1) }
+                .copied().unwrap_or(0);
+            let fname = self.receiver_string(fname_h, pc)?;
+            // Find declaring class + type walking the hierarchy.
+            let mut cur = Some(desc.clone());
+            let mut found: Option<FieldKey> = None;
+            while let Some(c) = cur {
+                let Some(info) = self.classes.get(&c) else { break };
+                if let Some(f) = info.instance_fields.iter().find(|f| f.name == fname) {
+                    found = Some((c.clone(), f.name.clone(), f.type_desc.clone()));
+                    break;
+                }
+                cur = info.superclass.clone();
+            }
+            let key = found.unwrap_or((desc, fname, "Ljava/lang/Object;".to_string()));
+            let offset = match self.unsafe_offsets.iter().position(|k| *k == key) {
+                Some(i) => i as u32 + 1,
+                None => { self.ensure_statics(&key.0); self.unsafe_offsets.push(key); self.unsafe_offsets.len() as u32 }
+            };
+            let updater_class = if sig.ends_with("AtomicLongFieldUpdater;") {
+                "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;"
+            } else if sig.ends_with("AtomicReferenceFieldUpdater;") {
+                "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;"
+            } else {
+                "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;"
+            };
+            let h = self.alloc_object(updater_class)?;
+            let obj = self.heap.get_mut((h - 1) as usize).ok_or(VmError::BadHandle { handle: h, pc })?;
+            obj.fields.insert((updater_class.to_string(), "offset".to_string(), "I".to_string()), offset);
+            return Ok(Outcome::ReturnObject(h));
+        }
+        let receiver = args.first().copied().unwrap_or(0);
+        let target = args.get(1).copied().unwrap_or(0);
+        let offset = self.object(receiver)
+            .and_then(|o| o.fields.iter().find(|((_, n, _), _)| n == "offset").map(|(_, v)| *v))
+            .unwrap_or(0) as usize;
+        let key = self.unsafe_offsets.get(offset.wrapping_sub(1)).cloned()
+            .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+        let cur = self.field_read_word(&key.0, &key.1, &key.2, target, pc)?;
+        let wide = key.2 == "J" || sig.ends_with(")J") || sig.contains(";J)") || sig.contains(";JJ)");
+        let cur_wide = if wide { self.field_read_wide(&key.0, &key.1, &key.2, target, pc)? } else { cur as i32 as i64 };
+        let ret = |v: u32| if sig.ends_with(")J") { Outcome::ReturnWide(v as i32 as i64) }
+            else if sig.ends_with(")I") { Outcome::ReturnInt(v as i32) }
+            else { Outcome::ReturnObject(v) };
+        match name {
+            "get" => Ok(if wide { Outcome::ReturnWide(cur_wide) } else { ret(cur) }),
+            "set" | "lazySet" => {
+                if wide {
+                    self.field_write_wide(&key.0, &key.1, &key.2, target, wide_arg(args, 2), pc)?;
+                } else {
+                    self.field_write_word(&key.0, &key.1, &key.2, target, args.get(2).copied().unwrap_or(0), pc)?;
+                }
+                Ok(Outcome::ReturnVoid)
+            }
+            "getAndSet" => {
+                if wide {
+                    self.field_write_wide(&key.0, &key.1, &key.2, target, wide_arg(args, 2), pc)?;
+                    Ok(Outcome::ReturnWide(cur_wide))
+                } else {
+                    self.field_write_word(&key.0, &key.1, &key.2, target, args.get(2).copied().unwrap_or(0), pc)?;
+                    Ok(ret(cur))
+                }
+            }
+            "compareAndSet" | "weakCompareAndSet" => {
+                if sig.contains(";JJ)") {
+                    let (expect, update) = (wide_arg(args, 2), wide_arg(args, 4));
+                    if cur_wide == expect {
+                        self.field_write_wide(&key.0, &key.1, &key.2, target, update, pc)?;
+                        Ok(Outcome::ReturnInt(1))
+                    } else { Ok(Outcome::ReturnInt(0)) }
+                } else {
+                    let (expect, update) = (args.get(2).copied().unwrap_or(0), args.get(3).copied().unwrap_or(0));
+                    if cur == expect {
+                        self.field_write_word(&key.0, &key.1, &key.2, target, update, pc)?;
+                        Ok(Outcome::ReturnInt(1))
+                    } else { Ok(Outcome::ReturnInt(0)) }
+                }
+            }
+            "getAndIncrement" | "incrementAndGet" | "getAndDecrement" | "decrementAndGet" | "getAndAdd" | "addAndGet" => {
+                if wide {
+                    let d: i64 = if name.to_lowercase().contains("add") { wide_arg(args, 2) }
+                        else if name.contains("ecrement") { -1 } else { 1 };
+                    let new = cur_wide.wrapping_add(d);
+                    self.field_write_wide(&key.0, &key.1, &key.2, target, new, pc)?;
+                    Ok(Outcome::ReturnWide(if name.starts_with("get") { cur_wide } else { new }))
+                } else {
+                    let d: i32 = if name.to_lowercase().contains("add") { args.get(2).copied().unwrap_or(0) as i32 }
+                        else if name.contains("ecrement") { -1 } else { 1 };
+                    let new = (cur as i32).wrapping_add(d);
+                    self.field_write_word(&key.0, &key.1, &key.2, target, new as u32, pc)?;
+                    Ok(ret(if name.starts_with("get") { cur } else { new as u32 }))
+                }
+            }
+            _ => Err(VmError::NoSuchMethod(format!("AtomicFieldUpdater.{name}"))),
+        }
+    }
+
     pub(super) fn native_atomic_long_fn(&mut self, args: &[u32], _sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 && name != "<init>" { return Err(VmError::NullPointer { pc }); }
@@ -7248,7 +8565,42 @@ impl Vm {
                     Ok(Outcome::ReturnWide(v))
                 }
             }
-            _ => Err(VmError::NoSuchMethod(format!("AtomicLong.{}", name))),
+            _ => {
+                // The rest of java.util.concurrent.atomic.AtomicLong: one
+                // interpreter step is atomic with respect to app threads.
+                let cur = match self.object(receiver).map(|o| &o.kind) { Some(ObjectKind::RustAtomicLong(n)) => *n, _ => 0 };
+                let store = |vm: &mut Self, v: i64| -> Result<(), VmError> {
+                    let obj = vm.heap.get_mut((receiver - 1) as usize).ok_or(VmError::BadHandle { handle: receiver, pc })?;
+                    if let ObjectKind::RustAtomicLong(n) = &mut obj.kind { *n = v; }
+                    Ok(())
+                };
+                match name {
+                    n if n.starts_with("compareAndSet") || n.starts_with("weakCompareAndSet") => {
+                        let (exp, upd) = (wide_arg(args, 1), wide_arg(args, 3));
+                        if cur == exp {
+                            store(self, upd)?;
+                            Ok(Outcome::ReturnInt(1))
+                        } else {
+                            Ok(Outcome::ReturnInt(0))
+                        }
+                    }
+                    n if n.starts_with("compareAndExchange") => {
+                        let (exp, upd) = (wide_arg(args, 1), wide_arg(args, 3));
+                        if cur == exp { store(self, upd)?; }
+                        Ok(Outcome::ReturnWide(cur))
+                    }
+                    "decrementAndGet" => { store(self, cur.wrapping_sub(1))?; Ok(Outcome::ReturnWide(cur.wrapping_sub(1))) }
+                    "getAndDecrement" => { store(self, cur.wrapping_sub(1))?; Ok(Outcome::ReturnWide(cur)) }
+                    "addAndGet" => { let d = wide_arg(args, 1); store(self, cur.wrapping_add(d))?; Ok(Outcome::ReturnWide(cur.wrapping_add(d))) }
+                    "getAndAdd" => { let d = wide_arg(args, 1); store(self, cur.wrapping_add(d))?; Ok(Outcome::ReturnWide(cur)) }
+                    "lazySet" | "setPlain" | "setOpaque" | "setRelease" => { store(self, wide_arg(args, 1))?; Ok(Outcome::ReturnVoid) }
+                    "getPlain" | "getOpaque" | "getAcquire" => Ok(Outcome::ReturnWide(cur)),
+                    "intValue" => Ok(Outcome::ReturnInt(cur as i32)),
+                    "floatValue" => Ok(Outcome::ReturnInt((cur as f32).to_bits() as i32)),
+                    "doubleValue" => Ok(Outcome::ReturnWide((cur as f64).to_bits() as i64)),
+                    _ => Err(VmError::NoSuchMethod(format!("AtomicLong.{}", name))),
+                }
+            }
         }
     }
 
@@ -7300,15 +8652,131 @@ impl Vm {
         }
     }
 
-    pub(super) fn native_reflect_array_fn(&mut self, args: &[u32], _sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
+    /// Tipo de los elementos de un array ("D", "Ljava/lang/String;"…).
+    fn array_elem_type(&self, arr: u32, pc: usize) -> Result<String, VmError> {
+        match self.object(arr) {
+            Some(o) if o.class.starts_with('[') => Ok(o.class[1..].to_string()),
+            Some(_) => Err(VmError::IllegalArgument("Argument is not an array".into())),
+            None => Err(VmError::NullPointer { pc }),
+        }
+    }
+
+    /// Los bits con que un array de `want` guarda un primitivo `have`,
+    /// ampliándolo como Java (int → long → float → double); None si no cabe.
+    pub(crate) fn widen_bits(have: &str, bits: u64, want: &str) -> Option<u64> {
+        if have == want {
+            return Some(bits);
+        }
+        let rank = |t: &str| "BSIJFD".find(t);
+        let int = match have {
+            "B" => bits as i8 as i64,
+            "S" => bits as i16 as i64,
+            "C" => bits as u16 as i64,
+            "I" => bits as i32 as i64,
+            "J" => bits as i64,
+            "F" if want == "D" => return Some((f32::from_bits(bits as u32) as f64).to_bits()),
+            _ => return None,
+        };
+        // char amplía a int o más, nunca a short ni byte.
+        let from = if have == "C" { 1 } else { rank(have)? };
+        if rank(want)? <= from {
+            return None;
+        }
+        Some(match want {
+            "S" | "I" => int as i32 as u32 as u64,
+            "J" => int as u64,
+            "F" => (int as f32).to_bits() as u64,
+            _ => (int as f64).to_bits(),
+        })
+    }
+
+    /// `Array.get/set` y sus variantes con tipo: los primitivos se
+    /// guardan por valor, no como referencia a su envoltorio.
+    fn array_element_fn(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
+        let a = |i: usize| args.get(i).copied().unwrap_or(0);
+        let (arr, idx) = (a(0), a(1) as i32);
+        let elem = self.array_elem_type(arr, pc)?;
+        let primitive = elem.len() == 1;
+        let mismatch = || VmError::IllegalArgument("array element type mismatch".into());
+        if name.starts_with("set") {
+            let given = &sig["(Ljava/lang/Object;I".len()..sig.len() - 2];
+            let bits = if given.len() == 1 {
+                let raw = if matches!(given, "J" | "D") { a(2) as u64 | (a(3) as u64) << 32 } else { a(2) as u64 };
+                if primitive { Self::widen_bits(given, raw, &elem) } else { None }.ok_or_else(mismatch)?
+            } else if primitive {
+                let (have, raw) = match self.object(a(2)).map(|o| &o.kind) {
+                    Some(ObjectKind::BoxedBool(v)) => ("Z", *v as u64),
+                    Some(ObjectKind::BoxedByte(v)) => ("B", *v as i32 as u32 as u64),
+                    Some(ObjectKind::BoxedShort(v)) => ("S", *v as i32 as u32 as u64),
+                    Some(ObjectKind::BoxedChar(v)) => ("C", *v as u64),
+                    Some(ObjectKind::BoxedInt(v)) => ("I", *v as u32 as u64),
+                    Some(ObjectKind::BoxedLong(v)) => ("J", *v as u64),
+                    Some(ObjectKind::BoxedFloat(v)) => ("F", *v as u64),
+                    Some(ObjectKind::BoxedDouble(v)) => ("D", *v),
+                    None => return Err(VmError::NullPointer { pc }),
+                    _ => return Err(mismatch()),
+                };
+                Self::widen_bits(have, raw, &elem).ok_or_else(mismatch)?
+            } else {
+                a(2) as u64
+            };
+            self.array_set(arr, idx, bits, pc)?;
+            return Ok(Outcome::ReturnVoid);
+        }
+        let bits = self.array_get(arr, idx, pc)?;
+        if name == "get" {
+            return Ok(Outcome::ReturnObject(match elem.as_str() {
+                "J" | "D" => {
+                    let (class, kind) = if elem == "J" {
+                        ("Ljava/lang/Long;", ObjectKind::BoxedLong(bits as i64))
+                    } else {
+                        ("Ljava/lang/Double;", ObjectKind::BoxedDouble(bits))
+                    };
+                    self.push_object(Object { class: class.into(), fields: Default::default(), kind, marked: false })
+                }
+                _ if primitive => self.box_for_type(bits as u32, &elem),
+                _ => bits as u32,
+            }));
+        }
+        let want = &sig[sig.len() - 1..];
+        let bits = if primitive { Self::widen_bits(&elem, bits, want) } else { None }.ok_or_else(mismatch)?;
+        Ok(if matches!(want, "J" | "D") { Outcome::ReturnWide(bits as i64) } else { Outcome::ReturnInt(bits as i32) })
+    }
+
+    pub(super) fn native_reflect_array_fn(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
         match name {
             "newInstance" => {
                 let cls = args.first().copied().unwrap_or(0);
-                let len = args.get(1).copied().unwrap_or(0) as usize;
                 let desc = match self.object(cls).map(|o| &o.kind) {
                     Some(ObjectKind::ClassObject(d)) => d.clone(),
                     _ => return Err(VmError::NullPointer { pc }),
                 };
+                if sig.contains("[I") {
+                    // int[] dimensions: outer array of inner arrays.
+                    let dims = args.get(1).copied().unwrap_or(0);
+                    let ndims = self.array_len(dims).unwrap_or(0);
+                    let mut lengths = Vec::new();
+                    for i in 0..ndims {
+                        lengths.push(self.array_get(dims, i as i32, pc)? as u32 as usize);
+                    }
+                    fn build(vm: &mut Vm, desc: &str, lengths: &[usize]) -> Result<u32, VmError> {
+                        if lengths.is_empty() {
+                            return vm.alloc_object(desc);
+                        }
+                        let arr_desc = format!("{}{}", "[".repeat(lengths.len()), desc);
+                        let h = vm.alloc_array(&arr_desc, lengths[0])?;
+                        if lengths.len() > 1 {
+                            for i in 0..lengths[0] {
+                                let inner = build(vm, desc, &lengths[1..])?;
+                                vm.array_set(h, i as i32, inner as u64, 0)?;
+                            }
+                        }
+                        Ok(h)
+                    }
+                    let h = build(self, &desc, &lengths)?;
+                    return Ok(Outcome::ReturnObject(h));
+                }
+                let len = args.get(1).copied().unwrap_or(0) as usize;
                 let arr_desc = format!("[{}", desc);
                 let h = self.alloc_array(&arr_desc, len)?;
                 Ok(Outcome::ReturnObject(h))
@@ -7318,19 +8786,7 @@ impl Vm {
                 let n = self.array_len(arr).ok_or(VmError::BadHandle { handle: arr, pc })?;
                 Ok(Outcome::ReturnInt(n as i32))
             }
-            "get" => {
-                let arr = args.first().copied().unwrap_or(0);
-                let idx = args.get(1).copied().unwrap_or(0) as i32;
-                let v = self.array_get(arr, idx, pc)?;
-                Ok(Outcome::ReturnObject(v as u32))
-            }
-            "set" => {
-                let arr = args.first().copied().unwrap_or(0);
-                let idx = args.get(1).copied().unwrap_or(0) as i32;
-                let val = args.get(2).copied().unwrap_or(0) as u64;
-                self.array_set(arr, idx, val, pc)?;
-                Ok(Outcome::ReturnVoid)
-            }
+            _ if name.starts_with("get") || name.starts_with("set") => self.array_element_fn(args, sig, name, pc),
             _ => Err(VmError::NoSuchMethod(format!("Array.{}", name))),
         }
     }
@@ -7340,8 +8796,58 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        // read() / read(byte[]) / read(byte[], off, len).
+        if args.len() == 1 {
+            let obj = self
+                .heap
+                .get_mut((receiver - 1) as usize)
+                .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+            return match &mut obj.kind {
+                ObjectKind::InputStream { data, pos } => {
+                    if *pos >= data.len() {
+                        Ok(Outcome::ReturnInt(-1))
+                    } else {
+                        let b = data[*pos];
+                        *pos += 1;
+                        Ok(Outcome::ReturnInt(b as i32))
+                    }
+                }
+                ObjectKind::TcpSocket(sock) => {
+                    // Network wait without the baton (other threads
+                    // and the UI keep running).
+                    let sock = sock.clone();
+                    let read = self.socket_read(&sock, 1)?;
+                    Ok(Outcome::ReturnInt(read.map_or(-1, |b| b[0] as i32)))
+                }
+                _ => Err(VmError::NoSuchMethod(
+                    "read called on non-InputStream receiver".into(),
+                )),
+            };
+        }
         let buf = args.get(1).copied().unwrap_or(0);
         let buf_len = self.array_len_checked(buf, pc)?;
+        let offset = args.get(2).copied().unwrap_or(0) as i32;
+        let want = if args.len() >= 4 {
+            args[3] as i32
+        } else {
+            buf_len as i32
+        };
+        if offset < 0 || want < 0 || offset as usize + want as usize > buf_len {
+            return Err(VmError::ArrayIndexOutOfBounds {
+                index: offset,
+                len: buf_len,
+                pc,
+            });
+        }
+        if want == 0 {
+            return Ok(Outcome::ReturnInt(0));
+        }
+        // Una clase de la app que solo define read().
+        if self.api_profile == ApiProfile::Android17
+            && !matches!(self.object(receiver).map(|o| &o.kind), Some(ObjectKind::InputStream { .. } | ObjectKind::TcpSocket(_)) | None)
+        {
+            return self.read_by_bytes(receiver, buf, offset as usize, want as usize);
+        }
         let chunk: Vec<u8> = {
             let obj = self
                 .heap
@@ -7352,10 +8858,18 @@ impl Vm {
                     if *pos >= data.len() {
                         return Ok(Outcome::ReturnInt(-1));
                     }
-                    let n = buf_len.min(data.len() - *pos);
+                    let n = (want as usize).min(data.len() - *pos);
                     let c = data[*pos..*pos + n].to_vec();
                     *pos += n;
                     c
+                }
+                ObjectKind::TcpSocket(sock) => {
+                    let sock = sock.clone();
+                    let read = self.socket_read(&sock, want as usize)?;
+                    match read {
+                        Some(c) => c,
+                        None => return Ok(Outcome::ReturnInt(-1)),
+                    }
                 }
                 _ => {
                     return Err(VmError::NoSuchMethod(
@@ -7365,54 +8879,251 @@ impl Vm {
             }
         };
         for (i, b) in chunk.iter().enumerate() {
-            self.array_set(buf, i as i32, *b as u64, pc)?;
+            self.array_set(buf, offset + i as i32, *b as u64, pc)?;
         }
         Ok(Outcome::ReturnInt(chunk.len() as i32))
     }
 
+    // ByteArrayOutputStream's protected `buf`/`count` fields are part
+    // of its contract: subclasses (BouncyCastle's HandshakeMessage)
+    // read/write them directly — reserving header bytes by bumping
+    // `count`, patching length into `buf`, passing `buf`/`count` on.
+    // Keep the fields and the Rust-side data in sync both ways.
+    fn baos_field(&self, receiver: u32, name: &str, ty: &str) -> u32 {
+        let field = asteroid_dex::FieldRef {
+            class_type: "Ljava/io/ByteArrayOutputStream;".into(),
+            name: name.into(),
+            field_type: ty.into(),
+        };
+        self.get_instance_field(receiver, &field, 0).unwrap_or(0)
+    }
+
+    fn baos_set_field(&mut self, receiver: u32, name: &str, ty: &str, value: u32) {
+        let field = asteroid_dex::FieldRef {
+            class_type: "Ljava/io/ByteArrayOutputStream;".into(),
+            name: name.into(),
+            field_type: ty.into(),
+        };
+        let _ = self.set_instance_field(receiver, &field, value, 0);
+    }
+
+    /// Current contents, honouring direct `buf`/`count` manipulation
+    /// by subclasses (count bumped to reserve bytes, bytes patched
+    /// into buf) and framework code that extends the Rust data
+    /// directly (data longer than count).
+    pub(super) fn baos_sync_in(&mut self, receiver: u32) -> Vec<u8> {
+        let data: Vec<u8> = match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::ByteArrayOutputStream(data)) => data.clone(),
+            _ => Vec::new(),
+        };
+        let count = self.baos_field(receiver, "count", "I") as i32;
+        let buf = self.baos_field(receiver, "buf", "[B");
+        if count < 0 || buf == 0 {
+            return data;
+        }
+        let count = count as usize;
+        if count < data.len() {
+            // Framework extended the Rust data behind the fields.
+            return data;
+        }
+        let buf_len = self.array_len(buf).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            if i < buf_len {
+                out.push(self.array_get_at(buf, i).unwrap_or(0) as u8);
+            } else if i < data.len() {
+                out.push(data[i]);
+            } else {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    /// Store contents back into the Rust data and the `buf`/`count`
+    /// fields (reusing the buf array while it has capacity).
+    pub(super) fn baos_sync_out(&mut self, receiver: u32, data: &[u8]) {
+        if let Some(obj) = self.heap.get_mut(receiver.wrapping_sub(1) as usize) {
+            obj.kind = ObjectKind::ByteArrayOutputStream(data.to_vec());
+        }
+        let mut buf = self.baos_field(receiver, "buf", "[B");
+        let capacity = if buf != 0 { self.array_len(buf).unwrap_or(0) } else { 0 };
+        if capacity < data.len() {
+            let new_cap = (data.len().max(64)).next_power_of_two();
+            match self.alloc_array("[B", new_cap) {
+                Ok(h) => buf = h,
+                Err(_) => return,
+            }
+        }
+        self.write_byte_array(buf, 0, &data);
+        self.baos_set_field(receiver, "buf", "[B", buf);
+        self.baos_set_field(receiver, "count", "I", data.len() as u32);
+    }
+
+    fn baos_is_socket(&self, receiver: u32) -> bool {
+        matches!(
+            self.object(receiver).map(|o| &o.kind),
+            Some(ObjectKind::TcpSocket(_))
+        )
+    }
+
+    fn baos_socket_write(&mut self, receiver: u32, bytes: &[u8]) -> Result<(), VmError> {
+        let sock = match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::TcpSocket(sock)) => sock.clone(),
+            _ => return Err(VmError::Io("socket cerrado".into())),
+        };
+        self.socket_write(&sock, bytes)
+    }
+
     pub(super) fn native_baos_init(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
-        let obj = self
-            .heap
-            .get_mut(receiver.wrapping_sub(1) as usize)
-            .ok_or(VmError::BadHandle { handle: receiver, pc })?;
-        obj.kind = ObjectKind::ByteArrayOutputStream(Vec::new());
+        if self.object(receiver).is_none() {
+            return Err(VmError::BadHandle { handle: receiver, pc });
+        }
+        let capacity = args.get(1).copied().unwrap_or(32) as usize;
+        let buf = self.alloc_array("[B", capacity.max(1))?;
+        if let Some(obj) = self.heap.get_mut(receiver.wrapping_sub(1) as usize) {
+            obj.kind = ObjectKind::ByteArrayOutputStream(Vec::new());
+        }
+        self.baos_set_field(receiver, "buf", "[B", buf);
+        self.baos_set_field(receiver, "count", "I", 0);
         Ok(Outcome::ReturnVoid)
     }
 
-    pub(super) fn native_baos_write(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_baos_write(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let buf = args.get(1).copied().unwrap_or(0);
-        let offset = args.get(2).copied().unwrap_or(0) as i32;
-        let buf_len = self.array_len_checked(buf, pc)?;
-        let len = if args.len() >= 4 { args[3] as i32 } else { buf_len as i32 };
-        if offset < 0 || len < 0 || offset as usize + len as usize > buf_len {
-            return Err(VmError::ArrayIndexOutOfBounds { index: offset, len: buf_len, pc });
+        // Dispatch by signature, not arg count: write(byte[]) also has
+        // two args (receiver + array) and must not be treated as
+        // write(int) — that truncated array writes to a single byte.
+        let bytes: Vec<u8> = if sig == "(I)V" {
+            vec![args.get(1).copied().unwrap_or(0) as u8]
+        } else {
+            let buf = args.get(1).copied().unwrap_or(0);
+            let offset = if sig == "([BII)V" { args.get(2).copied().unwrap_or(0) as i32 } else { 0 };
+            let buf_len = self.array_len_checked(buf, pc)?;
+            let len = if sig == "([BII)V" {
+                args.get(3).copied().unwrap_or(0) as i32
+            } else {
+                buf_len as i32
+            };
+            if offset < 0 || len < 0 || offset as usize + len as usize > buf_len {
+                return Err(VmError::ArrayIndexOutOfBounds { index: offset, len: buf_len, pc });
+            }
+            (0..len)
+                .map(|i| self.array_get(buf, offset + i, pc).map(|v| v as u8))
+                .collect::<Result<Vec<u8>, VmError>>()?
+        };
+        if self.baos_is_socket(receiver) {
+            self.baos_socket_write(receiver, &bytes)?;
+        } else if !self.baos_append_fast(receiver, &bytes) {
+            let mut data = self.baos_sync_in(receiver);
+            data.extend_from_slice(&bytes);
+            self.baos_sync_out(receiver, &data);
         }
-        let mut bytes = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            bytes.push(self.array_get(buf, offset + i, pc)? as u8);
+        Ok(Outcome::ReturnVoid)
+    }
+
+    /// Amortised O(len) append when the Rust copy and the Java
+    /// `buf`/`count` fields agree (the usual state): only the new bytes
+    /// are written and `buf` grows by doubling, like Java's
+    /// ByteArrayOutputStream. The full resync was O(size) per write,
+    /// quadratic for large streams (Peek's 3 MB Brand.json: 4.7 s).
+    fn baos_append_fast(&mut self, receiver: u32, bytes: &[u8]) -> bool {
+        let data_len = match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::ByteArrayOutputStream(d)) => d.len(),
+            _ => return false,
+        };
+        let count = self.baos_field(receiver, "count", "I") as usize;
+        let mut buf = self.baos_field(receiver, "buf", "[B");
+        if buf == 0 || count != data_len {
+            return false;
         }
-        let obj = self
-            .heap
-            .get_mut((receiver - 1) as usize)
-            .ok_or(VmError::BadHandle { handle: receiver, pc })?;
-        match &mut obj.kind {
-            ObjectKind::ByteArrayOutputStream(data) => data.extend_from_slice(&bytes),
-            other => *other = ObjectKind::ByteArrayOutputStream(bytes),
+        let cap = self.array_len(buf).unwrap_or(0);
+        let need = count + bytes.len();
+        if cap < need {
+            let new_cap = need.max(cap.saturating_mul(2)).max(64);
+            let old: Vec<u8> = match self.object(buf).map(|o| &o.kind) {
+                Some(ObjectKind::Array { elems, .. }) => elems.read_le(0, count, 1),
+                _ => return false,
+            };
+            let Ok(h) = self.alloc_array("[B", new_cap) else { return false };
+            if let Some(ObjectKind::Array { elems, .. }) = self.heap.get_mut(h.wrapping_sub(1) as usize).map(|o| &mut o.kind) {
+                elems.write_bytes(0, &old);
+            }
+            buf = h;
+            self.baos_set_field(receiver, "buf", "[B", buf);
+        }
+        match self.heap.get_mut(buf.wrapping_sub(1) as usize).map(|o| &mut o.kind) {
+            Some(ObjectKind::Array { elems, .. }) => {
+                elems.write_bytes(count, bytes);
+            }
+            _ => return false,
+        }
+        if let Some(ObjectKind::ByteArrayOutputStream(d)) = self.heap.get_mut(receiver.wrapping_sub(1) as usize).map(|o| &mut o.kind) {
+            d.extend_from_slice(bytes);
+        }
+        self.baos_set_field(receiver, "count", "I", need as u32);
+        true
+    }
+
+    pub(super) fn native_baos_size(&mut self, args: &[u32], _pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        // Same length baos_sync_in would produce, without copying.
+        let data_len = match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::ByteArrayOutputStream(d)) => d.len(),
+            _ => 0,
+        };
+        let count = self.baos_field(receiver, "count", "I") as i32;
+        let buf = self.baos_field(receiver, "buf", "[B");
+        let n = if count < 0 || buf == 0 || (count as usize) < data_len { data_len } else { count as usize };
+        Ok(Outcome::ReturnInt(n as i32))
+    }
+
+    pub(super) fn native_baos_reset(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        if self.object(receiver).is_none() {
+            return Err(VmError::BadHandle { handle: receiver, pc });
+        }
+        self.baos_sync_out(receiver, &[]);
+        Ok(Outcome::ReturnVoid)
+    }
+
+    pub(super) fn native_baos_write_to(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        let target = args.get(1).copied().unwrap_or(0);
+        if target == 0 {
+            return Err(VmError::NullPointer { pc });
+        }
+        let bytes = self.baos_sync_in(receiver);
+        if self.baos_is_socket(target) {
+            self.baos_socket_write(target, &bytes)?;
+        } else if self
+            .object_class(target)
+            .map(|c| c == "Ljava/io/ByteArrayOutputStream;")
+            .unwrap_or(false)
+            || matches!(
+                self.object(target).map(|o| &o.kind),
+                Some(ObjectKind::ByteArrayOutputStream(_))
+            )
+        {
+            let mut data = self.baos_sync_in(target);
+            data.extend_from_slice(&bytes);
+            self.baos_sync_out(target, &data);
+        } else {
+            // Generic OutputStream subclass: go through its write().
+            let arr = self.alloc_array("[B", bytes.len())?;
+            self.write_byte_array(arr, 0, &bytes);
+            self.call_instance(target, "write", "([BII)V", &[target, arr, 0, bytes.len() as u32])?;
         }
         Ok(Outcome::ReturnVoid)
     }
 
     pub(super) fn native_baos_to_string(&mut self, args: &[u32], _pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
-        let bytes = match self.object(receiver).map(|o| &o.kind) {
-            Some(ObjectKind::ByteArrayOutputStream(data)) => data.clone(),
-            _ => Vec::new(),
-        };
+        let bytes = self.baos_sync_in(receiver);
         let s = String::from_utf8_lossy(&bytes).into_owned();
         let h = self.alloc_string(&s);
         Ok(Outcome::ReturnObject(h))
@@ -7420,14 +9131,9 @@ impl Vm {
 
     pub(super) fn native_baos_to_byte_array(&mut self, args: &[u32], _pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
-        let bytes = match self.object(receiver).map(|o| &o.kind) {
-            Some(ObjectKind::ByteArrayOutputStream(data)) => data.clone(),
-            _ => Vec::new(),
-        };
+        let bytes = self.baos_sync_in(receiver);
         let arr = self.alloc_array("[B", bytes.len())?;
-        for (i, b) in bytes.iter().enumerate() {
-            self.array_set_at(arr, i, *b as u64)?;
-        }
+        self.write_byte_array(arr, 0, &bytes);
         Ok(Outcome::ReturnObject(arr))
     }
 
@@ -7477,10 +9183,45 @@ impl Vm {
             }
             Some(ObjectKind::ClassObject(d)) => format!("class {d}"),
             _ => {
+                if let Some(text) = self.decimal_repr(handle) {
+                    return text;
+                }
                 let cls = self.object_class(handle).unwrap_or("?");
+                // Framework value objects whose toString is their
+                // stored string (Uri, URL, File).
+                for (class, field) in [
+                    ("Landroid/net/Uri;", "mUri"),
+                    ("Ljava/net/URL;", "mUrl"),
+                    ("Ljava/io/File;", "path"),
+                ] {
+                    if cls == class {
+                        if let Some(o) = self.object(handle) {
+                            if let Some(v) = o.fields.get(&(class.to_string(), field.to_string(), "Ljava/lang/String;".to_string())) {
+                                if let Some(text) = self.string_value(*v) {
+                                    return text.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
                 let name = cls.trim_start_matches('L').trim_end_matches(';');
                 format!("{name}@{handle:x}")
             }
+        }
+    }
+
+    fn set_throwable_word(&mut self, handle: u32, field: &str, ty: &str, v: u32) {
+        if handle == 0 {
+            return;
+        }
+        if let Some(obj) = self.heap.get_mut((handle - 1) as usize) {
+            let key = obj
+                .fields
+                .keys()
+                .find(|(_, n, t)| n == field && t == ty)
+                .cloned()
+                .unwrap_or_else(|| ("Ljava/lang/Throwable;".to_string(), field.to_string(), ty.to_string()));
+            obj.fields.insert(key, v);
         }
     }
 
@@ -7661,6 +9402,52 @@ impl Vm {
             "getCause" => Ok(Outcome::ReturnObject(
                 self.throwable_word(receiver, "cause", "Ljava/lang/Throwable;"),
             )),
+            "getLocalizedMessage" => Ok(Outcome::ReturnObject(self.throwable_word(
+                receiver,
+                "detailMessage",
+                "Ljava/lang/String;",
+            ))),
+            "initCause" => {
+                let cause = args.get(1).copied().unwrap_or(0);
+                self.set_throwable_word(receiver, "cause", "Ljava/lang/Throwable;", cause);
+                Ok(Outcome::ReturnObject(receiver))
+            }
+            "setStackTrace" => {
+                let st = args.get(1).copied().unwrap_or(0);
+                self.set_throwable_word(receiver, "stackTrace", "Ljava/lang/Object;", st);
+                Ok(Outcome::ReturnVoid)
+            }
+            "addSuppressed" => {
+                let ex = args.get(1).copied().unwrap_or(0);
+                if ex == 0 {
+                    return Err(VmError::NullPointer { pc });
+                }
+                let old = self.throwable_word(receiver, "suppressed", "[Ljava/lang/Throwable;");
+                let n = if old == 0 { 0 } else { self.array_len(old).unwrap_or(0) };
+                let arr = self.alloc_array("[Ljava/lang/Throwable;", n + 1)?;
+                for i in 0..n {
+                    let v = self.array_get_at(old, i).unwrap_or(0);
+                    let _ = self.array_set_at(arr, i, v);
+                }
+                let _ = self.array_set_at(arr, n, ex as u64);
+                self.set_throwable_word(receiver, "suppressed", "[Ljava/lang/Throwable;", arr);
+                Ok(Outcome::ReturnVoid)
+            }
+            "getSuppressed" => {
+                let v = self.throwable_word(receiver, "suppressed", "[Ljava/lang/Throwable;");
+                if v != 0 {
+                    // A copy, as in libcore.
+                    let n = self.array_len(v).unwrap_or(0);
+                    let arr = self.alloc_array("[Ljava/lang/Throwable;", n)?;
+                    for i in 0..n {
+                        let x = self.array_get_at(v, i).unwrap_or(0);
+                        let _ = self.array_set_at(arr, i, x);
+                    }
+                    Ok(Outcome::ReturnObject(arr))
+                } else {
+                    Ok(Outcome::ReturnObject(self.alloc_array("[Ljava/lang/Throwable;", 0)?))
+                }
+            }
             "getStackTrace" => {
                 let v = self.throwable_word(receiver, "stackTrace", "Ljava/lang/Object;");
                 if v != 0 {
@@ -7699,6 +9486,9 @@ impl Vm {
         match name {
             "elapsedRealtime" | "uptimeMillis" | "currentThreadTimeMillis" => Ok(
                 Outcome::ReturnWide(self.boot_instant.elapsed().as_millis() as i64),
+            ),
+            "elapsedRealtimeNanos" | "uptimeNanos" => Ok(
+                Outcome::ReturnWide(self.boot_instant.elapsed().as_nanos() as i64),
             ),
             "sleep" => Ok(Outcome::ReturnVoid),
             "setCurrentTimeMillis" => Ok(Outcome::ReturnInt(0)),
@@ -7891,12 +9681,10 @@ impl Vm {
         Ok(Some(text))
     }
 
-    fn alloc_byte_array(&mut self, bytes: &[u8]) -> u32 {
+    pub(crate) fn alloc_byte_array(&mut self, bytes: &[u8]) -> u32 {
         let h = self.alloc_array("[B", bytes.len()).unwrap_or(0);
         if h != 0 {
-            for (i, b) in bytes.iter().enumerate() {
-                let _ = self.array_set_at(h, i, *b as u64);
-            }
+            self.write_byte_array(h, 0, bytes);
         }
         h
     }
@@ -7923,6 +9711,11 @@ impl Vm {
     ) -> Result<Outcome, VmError> {
         // Statics first: their first argument is not the parcel.
         match name {
+            "obtain" => {
+                let h = self.alloc_object("Landroid/os/Parcel;")?;
+                self.parcel_store(h, Vec::new(), 0, 0, 0, false, false, pc)?;
+                return Ok(Outcome::ReturnObject(h));
+            }
             "openFileDescriptor" => {
                 let h = self.alloc_object("Ljava/io/FileDescriptor;")?;
                 self.field_write_word("Ljava/io/FileDescriptor;", "descriptor", "I", h, 0xFFFF_FFFF, pc)?;
@@ -8089,6 +9882,15 @@ impl Vm {
                 self.parcel_put_u32(h, args.get(1).copied().unwrap_or(0), pc)?;
                 Ok(Outcome::ReturnVoid)
             }
+            "recycle" => {
+                self.parcel_store(h, Vec::new(), 0, 0, 0, false, false, pc)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "writeByte" => {
+                self.parcel_put_u32(h, args.get(1).copied().unwrap_or(0) & 0xff, pc)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "readByte" => Ok(Outcome::ReturnInt((self.parcel_get_u32(h, pc)? & 0xff) as i32)),
             "writeLong" => {
                 self.parcel_put(h, &wide_arg(args, 1).to_le_bytes(), pc)?;
                 Ok(Outcome::ReturnVoid)
@@ -8402,11 +10204,7 @@ impl Vm {
                     }
                     _ => {
                         let a1 = args.get(1).copied().unwrap_or(0);
-                        if a1 == 0 {
-                            "null".to_string()
-                        } else {
-                            self.object_repr(a1)
-                        }
+                        self.to_text(a1, pc)?
                     }
                 };
                 let mut out = text;
@@ -8450,7 +10248,7 @@ impl Vm {
                             let s = self.string_value(cs).unwrap_or("");
                             s.chars().skip(start).take(end.saturating_sub(start)).collect()
                         } else {
-                            self.object_repr(cs)
+                            self.to_text(cs, pc)?
                         }
                     }
                     _ => String::new(),
@@ -8560,6 +10358,19 @@ impl Vm {
     pub(super) fn native_binder_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
         match name {
             "getCallingPid" => Ok(Outcome::ReturnInt(std::process::id() as i32)),
+            "getCallingUid" | "clearCallingIdentity" if self.binder_caller.is_some() => {
+                let who = self.binder_caller.clone().unwrap_or_default();
+                let uid = self.app_uid(&who);
+                if name == "getCallingUid" { return Ok(Outcome::ReturnInt(uid as i32)); }
+                self.binder_caller = None;
+                Ok(Outcome::ReturnWide(uid as i64))
+            }
+            "restoreCallingIdentity" if self.api_profile == ApiProfile::Android17 => {
+                let uid = args.first().copied().unwrap_or(0);
+                self.binder_caller = if uid == 0 { None } else { self.package_for_uid(uid) };
+                Ok(Outcome::ReturnVoid)
+            }
+            "getCallingUid" if self.api_profile == ApiProfile::Android17 => Ok(Outcome::ReturnInt(self.my_uid() as i32)),
             "getCallingUid" => Ok(Outcome::ReturnInt(0)),
             "clearCallingIdentity" => Ok(Outcome::ReturnWide(0)),
             "init" | "destroy" | "restoreCallingIdentity" | "flushPendingCommands"
@@ -8582,13 +10393,13 @@ impl Vm {
                     .transact(receiver, code, &[], &mut reply);
                     match result {
                         Ok(()) => Ok(Outcome::ReturnVoid),
-                        Err(android2_binder::BinderError::BadHandle) => {
+                        Err(asteroid_binder::BinderError::BadHandle) => {
                             Err(VmError::NoSuchMethod(format!("Binder.transact: bad handle {receiver}")))
                         }
-                        Err(android2_binder::BinderError::DeadBinder) => {
+                        Err(asteroid_binder::BinderError::DeadBinder) => {
                             Err(VmError::NoSuchMethod(format!("Binder.transact: dead binder {receiver}")))
                         }
-                        Err(android2_binder::BinderError::TransactionFailed(e)) => {
+                        Err(asteroid_binder::BinderError::TransactionFailed(e)) => {
                             Err(VmError::NoSuchMethod(format!("Binder.transact failed: {e}")))
                         }
                     }
@@ -8602,19 +10413,87 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let text = self.object_repr(receiver);
+        let text = match self.elements_text(receiver, pc)? {
+            Some(t) => t,
+            None => self.object_repr(receiver),
+        };
         let h = self.alloc_string(&text);
         Ok(Outcome::ReturnObject(h))
     }
 
+    /// `String.valueOf(Object)`: el `toString()` del propio objeto, sea del
+    /// sistema o de la app.
+    pub(crate) fn to_text(&mut self, h: u32, pc: usize) -> Result<String, VmError> {
+        if h == 0 {
+            return Ok("null".into());
+        }
+        if let Some(s) = self.string_value(h) {
+            return Ok(s.to_string());
+        }
+        let Some(cls) = self.object_class(h).map(|s| s.to_string()) else { return Ok(self.object_repr(h)) };
+        const SIG: &str = "()Ljava/lang/String;";
+        match self.find_method(&cls, "toString", SIG) {
+            Some(m) => match self.exec_method("", &m, SIG, &[h], pc)? {
+                Outcome::ReturnObject(0) => Ok("null".into()),
+                Outcome::ReturnObject(s) => Ok(self.string_value(s).unwrap_or("").to_string()),
+                _ => Ok(self.object_repr(h)),
+            },
+            None => Ok(self.object_repr(h)),
+        }
+    }
+
+    /// Texto de una colección o un mapa del sistema: `[a, b]`, `{k=v}`.
+    fn elements_text(&mut self, h: u32, pc: usize) -> Result<Option<String>, VmError> {
+        if self.object_class(h).is_none_or(|c| c.starts_with('[')) {
+            return Ok(None);
+        }
+        let pairs = self.map_pairs(h);
+        let items = match &pairs {
+            Some(_) => vec![],
+            None => match self.collection_elems_snapshot(h) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(if let Some(pairs) = pairs {
+            let mut parts = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let k = if k == h { "(this Map)".into() } else { self.to_text(k, pc)? };
+                let v = if v == h { "(this Map)".into() } else { self.to_text(v, pc)? };
+                parts.push(format!("{k}={v}"));
+            }
+            format!("{{{}}}", parts.join(", "))
+        } else {
+            let mut parts = Vec::with_capacity(items.len());
+            for e in items {
+                parts.push(if e == h { "(this Collection)".into() } else { self.to_text(e, pc)? });
+            }
+            format!("[{}]", parts.join(", "))
+        }))
+    }
+
     pub(super) fn native_string_length(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
-        let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
+        let h = args.first().copied().unwrap_or(0);
+        if let Some(k) = self.str_index_of(h) {
+            return Ok(Outcome::ReturnInt(self.str_index[k].nchars as i32));
+        }
+        let s = self.string_value(h).ok_or(VmError::NullPointer { pc })?;
         Ok(Outcome::ReturnInt(s.chars().count() as i32))
     }
 
     pub(super) fn native_string_char_at(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
-        let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
+        let h = args.first().copied().unwrap_or(0);
         let index = args.get(1).copied().unwrap_or(0) as i32;
+        if let Some(k) = self.str_index_of(h) {
+            let e = &self.str_index[k];
+            if index < 0 || index as usize >= e.nchars {
+                return Err(VmError::ArrayIndexOutOfBounds { index, len: e.nchars, pc });
+            }
+            let s = self.string_value(h).unwrap_or("");
+            let ch = s[e.byte_of(s, index as usize)..].chars().next().unwrap_or('\0');
+            return Ok(Outcome::ReturnInt(ch as u32 as i32));
+        }
+        let s = self.string_value(h).ok_or(VmError::NullPointer { pc })?;
         let len = s.chars().count();
         if index < 0 || index as usize >= len {
             return Err(VmError::ArrayIndexOutOfBounds {
@@ -8690,7 +10569,32 @@ impl Vm {
         sig: &str,
         pc: usize,
     ) -> Result<Outcome, VmError> {
-        let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
+        let h = args.first().copied().unwrap_or(0);
+        if let Some(k) = self.str_index_of(h) {
+            // Large string: search the UTF-8 bytes from the start char's
+            // byte offset; same results as the char loop below.
+            let needle: Option<String> = match sig {
+                "(Ljava/lang/String;)I" | "(Ljava/lang/String;I)I" => {
+                    Some(self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?)
+                }
+                "(I)I" | "(CI)I" | "(II)I" => {
+                    char::from_u32(args.get(1).copied().unwrap_or(0)).map(|c| c.to_string())
+                }
+                _ => return Err(VmError::NoSuchMethod(format!("String.indexOf{sig}"))),
+            };
+            let from = if sig == "(I)I" || sig == "(Ljava/lang/String;)I" { 0 } else { args.get(2).copied().unwrap_or(0) as i32 };
+            let e = &self.str_index[k];
+            let start = (from.max(0) as usize).min(e.nchars);
+            let Some(needle) = needle else { return Ok(Outcome::ReturnInt(-1)) };
+            let s = self.string_value(h).unwrap_or("");
+            let b = e.byte_of(s, start);
+            let idx = match s[b..].find(needle.as_str()) {
+                Some(off) => e.char_of(s, b + off) as i32,
+                None => -1,
+            };
+            return Ok(Outcome::ReturnInt(idx));
+        }
+        let s = self.receiver_string(h, pc)?;
         let chars: Vec<char> = s.chars().collect();
         let idx: i32 = match sig {
             "(Ljava/lang/String;)I" | "(Ljava/lang/String;I)I" => {
@@ -8770,31 +10674,40 @@ impl Vm {
 
     fn alloc_string_array(&mut self, pieces: &[String], pc: usize) -> Result<u32, VmError> {
         let arr = self.alloc_array("[Ljava/lang/String;", pieces.len())?;
+        // Root while filling: piece allocations trigger GC and
+        // the array is only in a Rust local (ES String.split
+        // died here and the folder load aborted).
+        let saved_roots = self.extra_gc_roots.len();
+        self.extra_gc_roots.push(arr);
+        let mut result = Ok(arr);
         for (i, piece) in pieces.iter().enumerate() {
             let h = self.alloc_string(piece);
-            self.array_set(arr, i as i32, h as u64, pc)?;
+            if let Err(e) = self.array_set(arr, i as i32, h as u64, pc) {
+                result = Err(e);
+                break;
+            }
         }
-        Ok(arr)
+        if self.extra_gc_roots.len() > saved_roots {
+            self.extra_gc_roots.truncate(saved_roots);
+        }
+        result
     }
 
     fn rx_replace_err(&self, e: RxReplaceErr) -> VmError {
         match e {
-            RxReplaceErr::IndexOutOfBounds => {
-                VmError::IndexOutOfBounds("No group 1".to_string())
-            }
-            RxReplaceErr::IllegalArgument => {
-                VmError::IllegalArgument("Illegal group reference".to_string())
-            }
+            RxReplaceErr::NoGroup(g) => VmError::IndexOutOfBounds(format!("No group {g}")),
+            RxReplaceErr::IllegalArgument(m) => VmError::IllegalArgument(m),
         }
     }
 
-    pub(super) fn native_string_replace_all(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_string_replace_all(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
         let text = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
         let pattern = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
         let repl = self.receiver_string(args.get(2).copied().unwrap_or(0), pc)?;
         let prog = RxProg::compile(&pattern).map_err(VmError::PatternSyntax)?;
         let chars: Vec<char> = text.chars().collect();
-        let out = rx_replace_all(&chars, &prog.prog, &repl).map_err(|e| self.rx_replace_err(e))?;
+        let out = rx_replace(&chars, &prog, &repl, name == "replaceFirst")
+            .map_err(|e| self.rx_replace_err(e))?;
         let h = self.alloc_string(&out);
         Ok(Outcome::ReturnObject(h))
     }
@@ -8856,7 +10769,7 @@ impl Vm {
         Ok(Outcome::ReturnInt(eq as i32))
     }
 
-    fn boxed_int64(&self, handle: u32) -> Option<i64> {
+    pub(crate) fn boxed_int64(&self, handle: u32) -> Option<i64> {
         match self.object(handle).map(|o| &o.kind) {
             Some(ObjectKind::BoxedByte(v)) => Some(*v as i64),
             Some(ObjectKind::BoxedShort(v)) => Some(*v as i64),
@@ -8897,13 +10810,13 @@ impl Vm {
         pc: usize,
     ) -> Result<String, VmError> {
         let bad = || VmError::IllegalArgument(format!("bad conversion %{conv}"));
+        // Un argumento nulo se escribe "null" con cualquier conversión.
+        if handle == 0 && matches!(conv, 'd' | 'x' | 'X' | 'o' | 'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' | 'c' | 'C' | 'h' | 'H') {
+            return Ok(if conv.is_uppercase() { "NULL".into() } else { "null".into() });
+        }
         Ok(match conv {
             's' | 'S' => {
-                let mut text = if handle == 0 {
-                    "null".to_string()
-                } else {
-                    self.object_repr(handle)
-                };
+                let mut text = self.to_text(handle, pc)?;
                 if let Some(p) = prec {
                     text = text.chars().take(p).collect();
                 }
@@ -9268,10 +11181,11 @@ impl Vm {
         match name {
             "compile" => {
                 let source = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
-                let prog = RxProg::compile(&source).map_err(VmError::PatternSyntax)?;
+                let flags = args.get(1).copied().unwrap_or(0) as i32;
+                let prog = RxProg::compile_flags(&source, flags).map_err(VmError::PatternSyntax)?;
                 let h = self.push_object(Object {
                     class: "Ljava/util/regex/Pattern;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustPattern { source, prog },
                                     marked: false,
                 });
@@ -9289,8 +11203,9 @@ impl Vm {
                 let text = self.charseq_string(args.get(1).copied().unwrap_or(0), pc)?;
                 let h = self.push_object(Object {
                     class: "Ljava/util/regex/Matcher;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustMatcher {
+                        append_pos: 0,
                         prog,
                         text: text.chars().collect(),
                         matched: None,
@@ -9298,6 +11213,9 @@ impl Vm {
                     },
                                     marked: false,
                 });
+                // Matcher.pattern() hands back the Pattern it came from.
+                let pat = args.first().copied().unwrap_or(0);
+                self.set_obj_field(h, "Ljava/util/regex/Matcher;", "a2:pattern", "Ljava/util/regex/Pattern;", pat);
                 Ok(Outcome::ReturnObject(h))
             }
             "split" => {
@@ -9319,6 +11237,14 @@ impl Vm {
                 Ok(Outcome::ReturnObject(h))
             }
             "flags" => Ok(Outcome::ReturnInt(0)),
+            "quote" => {
+                // Pattern.quote: literal pattern, \Q...\E with
+                // embedded \E escaped as in the JDK.
+                let text = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
+                let quoted = format!("\\Q{}\\E", text.replace("\\E", "\\E\\\\E\\Q"));
+                let h = self.alloc_string(&quoted);
+                Ok(Outcome::ReturnObject(h))
+            }
             _ => Err(VmError::NoSuchMethod(format!("Pattern.{name}"))),
         }
     }
@@ -9346,6 +11272,14 @@ impl Vm {
         Ok(())
     }
 
+    /// Swap the matcher's append position, returning the previous one.
+    fn matcher_append_pos(&mut self, matcher: u32, new: usize) -> usize {
+        match self.heap.get_mut(matcher.wrapping_sub(1) as usize).map(|o| &mut o.kind) {
+            Some(ObjectKind::RustMatcher { append_pos, .. }) => std::mem::replace(append_pos, new),
+            _ => 0,
+        }
+    }
+
     pub(super) fn native_matcher_fn(
         &mut self,
         args: &[u32],
@@ -9354,29 +11288,79 @@ impl Vm {
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
+        if name == "quoteReplacement" {
+            let quoted = self.receiver_string(receiver, pc)?.replace('\\', "\\\\").replace('$', "\\$");
+            return Ok(Outcome::ReturnObject(self.alloc_string(&quoted)));
+        }
         let (prog, text, cur_matched, cur_next) = match self.object(receiver).map(|o| &o.kind) {
             Some(ObjectKind::RustMatcher {
                 prog,
                 text,
                 matched,
                 next_search,
+                ..
             }) => (prog.clone(), text.clone(), *matched, *next_search),
             _ => return Err(VmError::BadHandle { handle: receiver, pc }),
         };
+        // Región de búsqueda: `win` es el texto que ve la expresión, que
+        // empieza en `base` del texto entero.
+        const M: &str = "Ljava/util/regex/Matcher;";
+        let bounded = self.obj_field(receiver, M, "a2:region", "Z") != 0;
+        let (rs, re) = if bounded {
+            (self.obj_field(receiver, M, "a2:from", "I") as usize, (self.obj_field(receiver, M, "a2:to", "I") as usize).min(text.len()))
+        } else { (0, text.len()) };
+        let open = self.obj_field(receiver, M, "a2:open", "I");
+        let base = if open == 0 { rs } else { 0 };
+        let win = &text[base..re];
         match name {
+            "region" => {
+                let (from, to) = (args.get(1).copied().unwrap_or(0) as i32, args.get(2).copied().unwrap_or(0) as i32);
+                if from < 0 || to < from || to as usize > text.len() {
+                    return Err(VmError::IndexOutOfBounds(format!("start={from} end={to} length={}", text.len())));
+                }
+                self.matcher_set_state(receiver, None, from as usize, pc)?;
+                self.matcher_append_pos(receiver, 0);
+                self.set_obj_field(receiver, M, "a2:region", "Z", 1);
+                self.set_obj_field(receiver, M, "a2:from", "I", from as u32);
+                self.set_obj_field(receiver, M, "a2:to", "I", to as u32);
+                Ok(Outcome::ReturnObject(receiver))
+            }
+            "regionStart" => Ok(Outcome::ReturnInt(rs as i32)),
+            "regionEnd" => Ok(Outcome::ReturnInt(re as i32)),
+            // Bit 0: bordes sin anclar; bit 1: bordes transparentes.
+            "useAnchoringBounds" | "useTransparentBounds" => {
+                let on = args.get(1).copied().unwrap_or(0) != 0;
+                let bit = if name == "useAnchoringBounds" { 1 } else { 2 };
+                let set = on == (bit == 2);
+                self.set_obj_field(receiver, M, "a2:open", "I", if set { open | bit } else { open & !bit });
+                Ok(Outcome::ReturnObject(receiver))
+            }
+            "pattern" => {
+                return Ok(Outcome::ReturnObject(self.obj_field(receiver, "Ljava/util/regex/Matcher;", "a2:pattern", "Ljava/util/regex/Pattern;")));
+            }
             "find" => {
+                // find(int) olvida la región.
+                let (win, base) = if sig == "(I)Z" {
+                    self.set_obj_field(receiver, M, "a2:region", "Z", 0);
+                    (&text[..], 0)
+                } else { (win, base) };
                 let from = if sig == "(I)Z" {
                     args.get(1).copied().unwrap_or(0) as i32
                 } else {
-                    cur_next as i32
+                    cur_next.max(rs) as i32
                 };
+                if sig != "(I)Z" && from as usize > re {
+                    // Ya no queda texto donde buscar.
+                    self.matcher_set_state(receiver, None, text.len() + 1, pc)?;
+                    return Ok(Outcome::ReturnInt(0));
+                }
                 if from < 0 || from as usize > text.len() {
                     return Err(VmError::IndexOutOfBounds(format!(
                         "start index {from} > text length {}",
                         text.len()
                     )));
                 }
-                let m = rx_find_from(&text, &prog.prog, from as usize);
+                let m = rx_find_from(win, &prog.prog, from as usize - base).map(|(s, e)| (s + base, e + base));
                 let next = match m {
                     Some((s, e)) => {
                         if e > s {
@@ -9391,17 +11375,16 @@ impl Vm {
                 Ok(Outcome::ReturnInt(m.is_some() as i32))
             }
             "matches" => {
-                let ok = rx_matches_full(&text, &prog.prog);
+                let ok = if rs == base { rx_matches_full(win, &prog.prog) } else { rx_match_between(&prog.prog, win, rs - base, win.len()) };
                 if ok {
-                    let len = text.len();
-                    self.matcher_set_state(receiver, Some((0, len)), len, pc)?;
+                    self.matcher_set_state(receiver, Some((rs, re)), re, pc)?;
                 } else {
                     self.matcher_set_state(receiver, None, text.len() + 1, pc)?;
                 }
                 Ok(Outcome::ReturnInt(ok as i32))
             }
             "lookingAt" => {
-                let m = rx_anchored(&prog.prog, &text, 0).map(|e| (0, e));
+                let m = rx_anchored(&prog.prog, win, rs - base).map(|e| (rs, e + base));
                 let next = match m {
                     Some((s, e)) => {
                         if e > s {
@@ -9427,8 +11410,24 @@ impl Vm {
                 if idx < 0 {
                     return Err(VmError::IndexOutOfBounds(format!("group index {idx}")));
                 }
-                if idx > 0 {
+                if idx as usize > prog.groups {
                     return Err(VmError::IndexOutOfBounds(format!("No group {idx}")));
+                }
+                if idx > 0 {
+                    // Group n: rerun the match with capture slots.
+                    let caps = rx_captures(&prog.prog, prog.groups, win, s.saturating_sub(base)).unwrap_or_default();
+                    let gs = caps.get(2 * idx as usize).copied().flatten().map(|p| p + base);
+                    let ge = caps.get(2 * idx as usize + 1).copied().flatten().map(|p| p + base);
+                    return match (name, gs, ge) {
+                        ("group", Some(a), Some(b)) if a <= b => {
+                            let slice: String = text[a..b].iter().collect();
+                            Ok(Outcome::ReturnObject(self.alloc_string(&slice)))
+                        }
+                        ("group", _, _) => Ok(Outcome::ReturnObject(0)),
+                        ("start", Some(a), Some(_)) => Ok(Outcome::ReturnInt(a as i32)),
+                        ("end", Some(_), Some(b)) => Ok(Outcome::ReturnInt(b as i32)),
+                        _ => Ok(Outcome::ReturnInt(-1)),
+                    };
                 }
                 match name {
                     "group" => {
@@ -9440,8 +11439,9 @@ impl Vm {
                     _ => Ok(Outcome::ReturnInt(e as i32)),
                 }
             }
-            "groupCount" => Ok(Outcome::ReturnInt(0)),
+            "groupCount" => Ok(Outcome::ReturnInt(prog.groups as i32)),
             "reset" => {
+                self.set_obj_field(receiver, M, "a2:region", "Z", 0);
                 let new_text: Option<Vec<char>> = if sig.starts_with("(Ljava") {
                     Some(
                         self.charseq_string(args.get(1).copied().unwrap_or(0), pc)?
@@ -9459,9 +11459,11 @@ impl Vm {
                     text: t,
                     matched: m,
                     next_search: n,
+                    append_pos,
                     ..
                 } = &mut obj.kind
                 {
+                    *append_pos = 0;
                     if let Some(chars) = new_text {
                         *t = chars;
                     }
@@ -9470,9 +11472,32 @@ impl Vm {
                 }
                 Ok(Outcome::ReturnObject(receiver))
             }
-            "replaceAll" => {
+            "appendReplacement" => {
+                let (s, e) = cur_matched
+                    .ok_or_else(|| VmError::IllegalState("No match available".to_string()))?;
+                let repl = self.receiver_string(args.get(2).copied().unwrap_or(0), pc)?;
+                let from = self.matcher_append_pos(receiver, e);
+                let mut out: String = text[from.min(s)..s].iter().collect();
+                if let Err(err) = rx_expand_repl(&mut out, &repl, &prog, &text, s, e) {
+                    self.matcher_append_pos(receiver, from);
+                    return Err(self.rx_replace_err(err));
+                }
+                let piece = self.alloc_string(&out);
+                self.native_string_builder_append(&[args.get(1).copied().unwrap_or(0), piece], pc)?;
+                Ok(Outcome::ReturnObject(receiver))
+            }
+            "appendTail" => {
+                let from = self.matcher_append_pos(receiver, text.len());
+                self.matcher_append_pos(receiver, from);
+                let out: String = text[from.min(text.len())..].iter().collect();
+                let sb = args.get(1).copied().unwrap_or(0);
+                let piece = self.alloc_string(&out);
+                self.native_string_builder_append(&[sb, piece], pc)?;
+                Ok(Outcome::ReturnObject(sb))
+            }
+            "replaceAll" | "replaceFirst" => {
                 let repl = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
-                let out = rx_replace_all(&text, &prog.prog, &repl)
+                let out = rx_replace(&text, &prog, &repl, name == "replaceFirst")
                     .map_err(|e| self.rx_replace_err(e))?;
                 let len = text.len();
                 self.matcher_set_state(receiver, None, len + 1, pc)?;
@@ -9494,7 +11519,8 @@ impl Vm {
             return Err(VmError::NullPointer { pc });
         }
         let key = self.receiver_string(key_h, pc)?;
-        let found = self.system_props.get(&key).cloned().or_else(|| {
+        let modern = if self.api_profile == crate::profile::ApiProfile::Android17 && !self.changed_props.contains(&key) { self.property17(&key) } else { None };
+        let found = modern.or_else(|| self.system_props.get(&key).cloned()).or_else(|| {
             if sig == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;" {
                 let def_h = args.get(1).copied().unwrap_or(0);
                 if def_h == 0 {
@@ -9519,6 +11545,7 @@ impl Vm {
         }
         let key = self.receiver_string(key_h, pc)?;
         let val = self.receiver_string(val_h, pc)?;
+        self.changed_props.insert(key.clone());
         let prev = self.system_props.insert(key, val);
         Ok(Outcome::ReturnObject(
             prev.map(|v| self.alloc_string(&v)).unwrap_or(0),
@@ -9538,7 +11565,9 @@ impl Vm {
         ))
     }
 
-    pub(super) fn native_thread_init(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(crate) fn native_thread_init(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        // Lo que sigue al nombre es el tamaño de pila, no una referencia.
+        let args = &args[..args.len().min(4)];
         let receiver = args.first().copied().unwrap_or(0);
         let name_h = args
             .iter()
@@ -9577,7 +11606,20 @@ impl Vm {
             "Thread".to_string()
         };
         self.thread_registry.register(name, receiver);
-        
+        // Runnable target: first non-String, non-ThreadGroup arg.
+        let target = args.iter().skip(1).copied().find(|&h| {
+            h != 0
+                && !matches!(self.object(h).map(|o| &o.kind), Some(ObjectKind::RustString(_)))
+                && self.object_class(h) != Some("Ljava/lang/ThreadGroup;")
+        }).unwrap_or(0);
+        if target != 0 {
+            if let Some(obj) = self.heap.get_mut(receiver.wrapping_sub(1) as usize) {
+                obj.fields.insert(
+                    ("Ljava/lang/Thread;".to_string(), "target".to_string(), "Ljava/lang/Runnable;".to_string()),
+                    target,
+                );
+            }
+        }
         Ok(Outcome::ReturnVoid)
     }
 
@@ -9619,6 +11661,58 @@ impl Vm {
                 Ok(Outcome::ReturnVoid)
             }
             "getId" => Ok(Outcome::ReturnWide(receiver as i64)),
+            "getStackTrace" => {
+                // Real frames of the cooperative interpreter.
+                let arr = self.capture_stack_trace_array();
+                Ok(Outcome::ReturnObject(arr))
+            }
+            // La constante de verdad: las apps la comparan con `==`.
+            "getState" => {
+                let state = match self.thread_registry.get(receiver) {
+                    Some(t) if t.alive => "RUNNABLE",
+                    Some(t) if t.started => "TERMINATED",
+                    _ => "NEW",
+                };
+                const STATE: &str = "Ljava/lang/Thread$State;";
+                Ok(Outcome::ReturnObject(self.statics.get(&(STATE.into(), state.into(), STATE.into())).copied().unwrap_or(0)))
+            }
+            "getThreadGroup" => Ok(Outcome::ReturnObject(self.alloc_object("Ljava/lang/ThreadGroup;").unwrap_or(0))),
+            "getDefaultUncaughtExceptionHandler" => Ok(Outcome::ReturnObject(
+                self.statics.get(&("Ljava/lang/Thread;".to_string(), "defaultHandler".to_string(), "Ljava/lang/Thread$UncaughtExceptionHandler;".to_string())).copied().unwrap_or(0),
+            )),
+            "setDefaultUncaughtExceptionHandler" => {
+                let h = args.first().copied().unwrap_or(0);
+                self.statics.insert(("Ljava/lang/Thread;".to_string(), "defaultHandler".to_string(), "Ljava/lang/Thread$UncaughtExceptionHandler;".to_string()), h);
+                Ok(Outcome::ReturnVoid)
+            }
+            // AOSP: the thread's own handler, else its ThreadGroup
+            // (which forwards to the default handler).
+            "getUncaughtExceptionHandler" => {
+                let own = self.obj_field(receiver, "Ljava/lang/Thread;", "a2:ueh", "Ljava/lang/Thread$UncaughtExceptionHandler;");
+                if own != 0 {
+                    return Ok(Outcome::ReturnObject(own));
+                }
+                let key = ("Ljava/lang/ThreadGroup;".to_string(), "a2:main".to_string(), "Ljava/lang/ThreadGroup;".to_string());
+                let group = match self.statics.get(&key).copied() {
+                    Some(g) if g != 0 => g,
+                    _ => {
+                        let g = self.alloc_object("Ljava/lang/ThreadGroup;").unwrap_or(0);
+                        self.statics.insert(key, g);
+                        g
+                    }
+                };
+                Ok(Outcome::ReturnObject(group))
+            }
+            "setUncaughtExceptionHandler" => {
+                let h = args.get(1).copied().unwrap_or(0);
+                self.set_obj_field(receiver, "Ljava/lang/Thread;", "a2:ueh", "Ljava/lang/Thread$UncaughtExceptionHandler;", h);
+                Ok(Outcome::ReturnVoid)
+            }
+            "getContextClassLoader" => Ok(Outcome::ReturnObject(self.app_class_loader()?)),
+            "setContextClassLoader" | "checkAccess" => Ok(Outcome::ReturnVoid),
+            "setPriority" | "setDaemon" => Ok(Outcome::ReturnVoid),
+            "getPriority" => Ok(Outcome::ReturnInt(5)),
+            "isDaemon" => Ok(Outcome::ReturnInt(0)),
             "isAlive" => {
                 // Check if thread is alive in thread registry
                 let alive = self.thread_registry.get(receiver)
@@ -9626,99 +11720,101 @@ impl Vm {
                     .unwrap_or(0);
                 Ok(Outcome::ReturnInt(alive))
             }
-            "start" => {
-                // Thread.start() - spawn a real Rust thread to execute run()
-                use crate::thread::spawn_thread;
-                use std::sync::{Arc, Mutex};
-                
-                let class_name = self.object_class(receiver).unwrap_or("Ljava/lang/Thread;");
-                
-                // Find the run() method: check bootstrap classes first, then DEX methods.
-                let Some((run_class, run_sig)) = self.classes.get(class_name)
-                    .and_then(|info| info.methods.iter().find(|m| m.name == "run"))
-                    .map(|m| (class_name.to_string(), m.signature.clone()))
-                    .or_else(|| {
-                        self.dex.methods.iter()
-                            .position(|m| m.class_type == class_name && m.name == "run")
-                            .and_then(|idx| {
-                                let mref = &self.dex.methods[idx];
-                                let proto = self.dex.protos.get(mref.proto_index)?;
-                                Some((mref.class_type.clone(),
-                                      crate::signature(&proto.parameters, &proto.return_type)))
-                            })
-                    })
-                else {
-                    return Ok(Outcome::ReturnVoid);
-                };
-                
-                // Get thread ID from registry
-                let thread_id = {
-                    if let Some(thread) = self.thread_registry.get(receiver) {
-                        thread.id
-                    } else {
-                        return Ok(Outcome::ReturnVoid);
-                    }
-                };
-                
-                // Create a new Vm instance for the thread (shares heap/classes via Arc)
-                // For now, we clone the VM - not true sharing but allows real thread execution
-                let mut vm_clone = Vm {
-                    dex: self.dex.clone(),
-                    heap: self.heap.clone(),
-                    current_thread: 0,
-                    service_manager: ServiceManager::new(),
-                    thread_contexts: HashMap::new(),
-                    classes: self.classes.clone(),
-                    statics: self.statics.clone(),
-                    statics_wide: self.statics_wide.clone(),
-                    class_objects: self.class_objects.clone(),
-                    output: self.output.clone(),
-                    resources: self.resources.clone(),
-                    resource_roots: self.resource_roots.clone(),
-                    monitors: self.monitors.clone(),
-                    thread_registry: self.thread_registry.clone(),
-                    rng_state: self.rng_state,
-                    runtime: self.runtime,
-                    initialized: self.initialized.clone(),
-                    initializing: self.initializing.clone(),
-                    system_props: self.system_props.clone(),
-                    default_locale: self.default_locale,
-                    boot_instant: self.boot_instant,
-                    headless: self.headless,
-                    event_log: self.event_log.clone(),
-                    trace_frames: Vec::new(),
-                    pending_trace: None,
-                };
-                vm_clone.thread_contexts.insert(thread_id, ThreadContext::new(thread_id));
-                
-                let vm_arc = Arc::new(Mutex::new(vm_clone));
-                let handle = spawn_thread(vm_arc, thread_id, run_class, "run".to_string(), run_sig, vec![receiver]);
-                
-                // Store the join handle in the thread registry
+            "start" if self.threads_enabled() => {
+                // Real thread: run() on its own OS thread (sched.rs).
+                if self.thread_registry.get(receiver).is_none() {
+                    self.thread_registry.register(format!("Thread-{receiver}"), receiver);
+                }
                 if let Some(thread) = self.thread_registry.get_mut(receiver) {
                     thread.alive = true;
-                    thread.join_handle = Some(handle);
+                    thread.started = true;
+                }
+                if !self.spawn_worker(crate::sched::Job::Thread { thread: receiver }, &format!("t{receiver}")) {
+                    return Err(VmError::Throw("java.lang.OutOfMemoryError".into(), "no se pudo crear el hilo".into()));
                 }
                 Ok(Outcome::ReturnVoid)
             }
+            "start" => {
+                // Cooperative thread model (declared): this VM has
+                // one heap and a synchronous Handler/Looper, so a
+                // spawned Rust thread with a cloned heap cannot
+                // publish fields back (Music's AlbumArtWorker sets
+                // mAlbumArtHandler then notifyAll; the waiter would
+                // re-wait forever on a null field). run() therefore
+                // executes inline until it returns or reaches
+                // Looper.loop(), which returns immediately in this
+                // model. isAlive is false afterwards.
+                if let Some(thread) = self.thread_registry.get_mut(receiver) {
+                    thread.alive = true;
+                    thread.started = true;
+                }
+                self.log_framework(
+                    "Thread.start: modelo cooperativo, run() inline hasta Looper.loop()/retorno".into(),
+                );
+                // Keep the caller rooted until run returns, including when
+                // the worker parks or throws. All threads share one heap.
+                self.inline_thread_parents.push(self.current_thread);
+                self.current_thread = receiver;
+                let result = self.call_instance(receiver, "run", "()V", &[receiver]);
+                self.current_thread = self.inline_thread_parents.pop().expect("Thread.start caller");
+                if let Some(thread) = self.thread_registry.get_mut(receiver) {
+                    thread.alive = false;
+                }
+                match result {
+                    Ok(_) => Ok(Outcome::ReturnVoid),
+                    Err(VmError::ThreadParked) => {
+                        self.log_framework("Thread.run aparcado en wait()/sleep largo (modelo cooperativo, hilo monitor)".into());
+                        Ok(Outcome::ReturnVoid)
+                    }
+                    Err(e) => {
+                        let detail = match &e {
+                            VmError::UncaughtException(h) => self.describe_exception(*h),
+                            other => format!("{other:?}"),
+                        };
+                        self.log_framework(format!("Thread.run falló: {detail}"));
+                        Ok(Outcome::ReturnVoid)
+                    }
+                }
+            }
             "run" => {
-                // Thread.run() - default implementation does nothing
-                // Subclasses should override this
+                // Thread.run(): dispatch to the Runnable target
+                // given to the constructor, if any.
+                let target = self.object(receiver)
+                    .and_then(|o| o.fields.get(&("Ljava/lang/Thread;".to_string(), "target".to_string(), "Ljava/lang/Runnable;".to_string())).copied())
+                    .unwrap_or(0);
+                if target != 0 && target != receiver {
+                    self.call_instance(target, "run", "()V", &[target])?;
+                }
                 Ok(Outcome::ReturnVoid)
             }
             "interrupt" => {
-                // Thread.interrupt() - mark thread as interrupted
-                if let Some(thread) = self.thread_registry.get_mut(receiver) {
-                    thread.interrupted = true;
-                }
+                self.interrupt_thread(receiver);
                 Ok(Outcome::ReturnVoid)
             }
+            // Static: the calling thread's mark, cleared by reading it.
+            "interrupted" => Ok(Outcome::ReturnInt(self.take_interrupt() as i32)),
             "isInterrupted" => {
                 // Thread.isInterrupted() - return whether thread is interrupted
                 let interrupted = self.thread_registry.get(receiver)
                     .map(|t| t.interrupted as i32)
                     .unwrap_or(0);
                 Ok(Outcome::ReturnInt(interrupted))
+            }
+            "join" if self.threads_enabled() => {
+                let ms = if args.len() >= 2 { args[1] as u64 } else { 0 };
+                let until = (ms > 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                let alive = |vm: &mut Vm| vm.thread_registry.get(receiver).map(|t| t.alive).unwrap_or(false);
+                self.check_interrupt()?;
+                if self.on_worker() {
+                    while alive(self) && !self.interrupt_pending() && !until.is_some_and(|t| std::time::Instant::now() >= t) {
+                        let step = std::time::Instant::now() + std::time::Duration::from_millis(20);
+                        self.worker_yield(crate::sched::WState::Wait { handle: receiver, until: Some(step), notified: false });
+                    }
+                } else {
+                    self.ui_wait_for(until, |vm| !alive(vm) || vm.interrupt_pending());
+                }
+                self.check_interrupt()?;
+                Ok(Outcome::ReturnVoid)
             }
             "join" => {
                 // Thread.join() - wait for the spawned thread to complete
@@ -9790,6 +11886,26 @@ impl Vm {
                 obj.kind = ObjectKind::RustWeakRef(0);
                 Ok(Outcome::ReturnVoid)
             }
+            // remove() espera a que se encole algo; los hilos de limpieza
+            // se quedan dormidos ahí en vez de recibir null.
+            "remove" if self.on_worker() => {
+                let millis = if args.len() >= 3 { wide_arg(args, 1).max(0) as u64 } else { 0 };
+                let until = (millis > 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(millis));
+                self.check_interrupt()?;
+                self.wait_on_handle(receiver, until);
+                self.check_interrupt()?;
+                Ok(Outcome::ReturnObject(0))
+            }
+            "poll" | "remove" => Ok(Outcome::ReturnObject(0)),
+            "isEnqueued" | "enqueue" => Ok(Outcome::ReturnInt(0)),
+            // Reference.refersTo (API 33): same referent, without get().
+            "refersTo" => {
+                let target = match self.object(receiver).map(|o| &o.kind) {
+                    Some(ObjectKind::RustWeakRef(t)) => *t,
+                    _ => 0,
+                };
+                Ok(Outcome::ReturnInt(i32::from(target == args.get(1).copied().unwrap_or(0))))
+            }
             _ => Err(VmError::NoSuchMethod(format!("WeakReference.{name}"))),
         }
     }
@@ -9832,9 +11948,11 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         let entries: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
         let keys: Vec<u32> = entries.iter().map(|(k, _)| *k).collect();
+        let mut fields: crate::object::FieldMap = Default::default();
+        fields.insert(("Ljava/util/HashMap$KeySet;".to_string(), "__map".to_string(), "Ljava/lang/Object;".to_string()), receiver);
         let h = self.push_object(Object {
             class: "Ljava/util/HashMap$KeySet;".into(),
-            fields: HashMap::new(),
+            fields,
             kind: ObjectKind::RustCollectionView(keys),
                     marked: false,
         });
@@ -9845,13 +11963,78 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         let entries: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
         let values: Vec<u32> = entries.iter().map(|(_, v)| *v).collect();
+        let mut fields: crate::object::FieldMap = Default::default();
+        fields.insert(("Ljava/util/HashMap$Values;".to_string(), "__map".to_string(), "Ljava/lang/Object;".to_string()), receiver);
         let h = self.push_object(Object {
             class: "Ljava/util/HashMap$Values;".into(),
-            fields: HashMap::new(),
+            fields,
             kind: ObjectKind::RustCollectionView(values),
                     marked: false,
         });
         Ok(Outcome::ReturnObject(h))
+    }
+
+    /// Mutating ops of HashMap.keySet()/values(): they act on the backing
+    /// map (Java views are live), then refresh the view's snapshot.
+    pub(super) fn native_map_view_fn(&mut self, args: &[u32], name: &str, sig: &str, pc: usize) -> Result<Outcome, VmError> {
+        let view = args.first().copied().unwrap_or(0);
+        let class = self.object_class(view).unwrap_or("").to_string();
+        let keys_view = class.ends_with("$KeySet;");
+        let map = self.obj_field(view, &class, "__map", "Ljava/lang/Object;");
+        if map == 0 {
+            return Err(VmError::NoSuchMethod(format!("{class}.{name}: vista sin mapa")));
+        }
+        let arg = args.get(1).copied().unwrap_or(0);
+        if arg == 0 && name != "remove" {
+            return Err(VmError::NullPointer { pc });
+        }
+        let others: Vec<u32> = if name == "remove" {
+            vec![arg]
+        } else if name == "removeIf" {
+            Vec::new()
+        } else {
+            self.collection_elems_snapshot_mut(arg).unwrap_or_default()
+        };
+        let hash = matches!(self.object(map).map(|o| &o.kind), Some(ObjectKind::RustHashMap(_)));
+        let entries: Vec<(u32, u32)> = if hash { self.hm_entries_mut(map, pc)?.clone() } else { self.map_pairs(map).unwrap_or_default() };
+        let mut keep = Vec::with_capacity(entries.len());
+        let mut gone = Vec::new();
+        let mut changed = false;
+        let mut removed_one = false;
+        for (k, v) in entries {
+            let item = if keys_view { k } else { v };
+            let hit = match name {
+                "removeIf" => matches!(
+                    self.call_instance(arg, "test", "(Ljava/lang/Object;)Z", &[arg, item])?,
+                    Outcome::ReturnInt(x) if x != 0
+                ),
+                _ => others.iter().any(|o| self.key_equals_mut(*o, item, pc)),
+            };
+            let drop = match name {
+                "retainAll" => !hit,
+                "remove" => hit && !removed_one,
+                _ => hit,
+            };
+            if drop {
+                changed = true;
+                removed_one = true;
+                gone.push(k);
+            } else {
+                keep.push((k, v));
+            }
+        }
+        let snapshot: Vec<u32> = keep.iter().map(|(k, v)| if keys_view { *k } else { *v }).collect();
+        if hash {
+            self.map_index.remove(&map);
+            *self.hm_entries_mut(map, pc)? = keep;
+        } else {
+            for k in gone { self.call_instance(map, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", &[map, k])?; }
+        }
+        if let Some(o) = self.heap.get_mut(view.wrapping_sub(1) as usize) {
+            o.kind = ObjectKind::RustCollectionView(snapshot);
+        }
+        let _ = sig;
+        Ok(Outcome::ReturnInt(changed as i32))
     }
 
     pub(super) fn native_hashmap_put_all(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
@@ -9860,10 +12043,7 @@ impl Vm {
         if source == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let entries: Vec<(u32, u32)> = match self.object(source).map(|o| &o.kind) {
-            Some(ObjectKind::RustHashMap(v)) => v.clone(),
-            _ => Vec::new(),
-        };
+        let entries = self.any_map_entries(source)?;
         if self.is_instance(receiver, "Ljava/util/LinkedHashMap;") {
             for (k, v) in entries {
                 self.native_hashmap_put(&[receiver, k, v], pc)?;
@@ -9877,7 +12057,7 @@ impl Vm {
             let snapshot: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
             let pos = snapshot
                 .iter()
-                .position(|(ek, _)| self.key_equals(*ek, k));
+                .position(|(ek, _)| self.key_equals_mut(*ek, k, pc));
             let entries_mut = self.hm_entries_mut(receiver, pc)?;
             match pos {
                 Some(i) => entries_mut[i].1 = v,
@@ -9906,7 +12086,7 @@ impl Vm {
     fn new_calendar(&mut self, millis: i64, offset_min: i32) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/Calendar;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustCalendar { millis, offset_min },
                     marked: false,
         })
@@ -9915,13 +12095,23 @@ impl Vm {
     fn new_timezone(&mut self, id: &str, offset_min: i32) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/TimeZone;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustTimeZone {
                 id: id.to_string(),
                 offset_min,
             },
                     marked: false,
         })
+    }
+
+    /// Milisegundos que un `DateFormat` suma a UTC: su zona o la del aparato.
+    pub(super) fn date_format_shift(&self, format: u32, class: &str, millis: i64) -> i64 {
+        let secs = millis.div_euclid(1000);
+        let own = self.tz_state(self.obj_field(format, class, "a2:zone", "Ljava/util/TimeZone;"));
+        1000 * match own {
+            Some((id, min)) => crate::localtime::zone(&id).map_or(min as i64 * 60, |z| z.at(secs).0 as i64),
+            None => crate::localtime::offset_min(secs) as i64 * 60,
+        }
     }
 
     fn tz_state(&self, handle: u32) -> Option<(String, i32)> {
@@ -9968,13 +12158,47 @@ impl Vm {
         pc: usize,
     ) -> Result<Outcome, VmError> {
         match name {
+            "<init>" => {
+                let receiver = args.first().copied().unwrap_or(0);
+                let offset = args
+                    .iter()
+                    .copied()
+                    .find_map(|h| self.tz_state(h))
+                    .map(|(_, off)| off)
+                    .unwrap_or_else(default_offset);
+                let int_args: Vec<i32> = if sig.starts_with("(I") {
+                    args.iter().skip(1).map(|v| *v as i32).collect()
+                } else {
+                    Vec::new()
+                };
+                let millis = if int_args.len() >= 3 {
+                    let mut c = civil_of(0);
+                    c.year = int_args[0] as i64;
+                    c.month = int_args[1].clamp(0, 11) as u32 + 1;
+                    c.day = int_args[2].max(1) as u32;
+                    c.hour = int_args.get(3).copied().unwrap_or(0).rem_euclid(24) as u32;
+                    c.min = int_args.get(4).copied().unwrap_or(0).rem_euclid(60) as u32;
+                    c.sec = int_args.get(5).copied().unwrap_or(0).rem_euclid(60) as u32;
+                    c.ms = 0;
+                    let dim = civil_days_in_month(c.year, c.month);
+                    c.day = c.day.min(dim);
+                    millis_of(&c) - offset as i64 * 60_000
+                } else {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0)
+                };
+                self.cal_store(receiver, millis, offset, pc)?;
+                return Ok(Outcome::ReturnVoid);
+            }
             "getInstance" => {
                 let offset = args
                     .iter()
                     .copied()
                     .find_map(|h| self.tz_state(h))
                     .map(|(_, off)| off)
-                    .unwrap_or(0);
+                    .unwrap_or_else(default_offset);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
@@ -10005,7 +12229,7 @@ impl Vm {
             "getTime" => {
                 let h = self.push_object(Object {
                     class: "Ljava/util/Date;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustDate(millis),
                                     marked: false,
                 });
@@ -10040,7 +12264,7 @@ impl Vm {
             }
             "set" => {
                 let mut c = civil_of(local);
-                if sig == "(IIIIII)V" {
+                if matches!(sig, "(III)V" | "(IIIII)V" | "(IIIIII)V") {
                     c.year = args.get(1).copied().unwrap_or(0) as i32 as i64;
                     c.month = (args.get(2).copied().unwrap_or(0) as i32).clamp(0, 11) as u32 + 1;
                     c.day = args.get(3).copied().unwrap_or(0);
@@ -10171,7 +12395,10 @@ impl Vm {
                 Ok(Outcome::ReturnVoid)
             }
             "getTimeZone" => {
-                let h = self.new_timezone("GMT", offset);
+                let id = if offset == default_offset() { crate::localtime::zone_id().to_string() }
+                    else if offset == 0 { "GMT".to_string() }
+                    else { format!("GMT{}{:02}:{:02}", if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60) };
+                let h = self.new_timezone(&id, offset);
                 Ok(Outcome::ReturnObject(h))
             }
             "compareTo" => {
@@ -10204,10 +12431,10 @@ impl Vm {
                 let cls = self
                     .object(receiver)
                     .map(|o| o.class.clone())
-                    .unwrap_or_else(|| "Ljava/util/Calendar;".to_string());
+                    .unwrap_or_else(|| "Ljava/util/Calendar;".into());
                 let h = self.push_object(Object {
                     class: cls,
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCalendar { millis, offset_min: offset },
                                     marked: false,
                 });
@@ -10220,7 +12447,7 @@ impl Vm {
     pub(super) fn native_timezone_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
         match name {
             "getDefault" => {
-                let h = self.new_timezone("GMT", 0);
+                let h = self.new_timezone(crate::localtime::zone_id(), default_offset());
                 Ok(Outcome::ReturnObject(h))
             }
             "getTimeZone" => {
@@ -10260,54 +12487,12 @@ impl Vm {
         }
     }
 
-    fn bb_take(
-        &self,
-        handle: u32,
-        pc: usize,
-    ) -> Result<(Vec<u8>, usize, usize, bool, usize), VmError> {
-        match self.object(handle).map(|o| &o.kind) {
-            Some(ObjectKind::RustByteBuffer {
-                data,
-                pos,
-                limit,
-                le,
-                scale,
-            }) => Ok((data.clone(), *pos, *limit, *le, *scale)),
-            _ => Err(VmError::BadHandle { handle, pc }),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bb_store(
-        &mut self,
-        handle: u32,
-        data: Vec<u8>,
-        pos: usize,
-        limit: usize,
-        le: bool,
-        scale: usize,
-        pc: usize,
-    ) -> Result<(), VmError> {
-        let obj = self
-            .heap
-            .get_mut(handle.wrapping_sub(1) as usize)
-            .ok_or(VmError::BadHandle { handle, pc })?;
-        obj.kind = ObjectKind::RustByteBuffer {
-            data,
-            pos,
-            limit,
-            le,
-            scale,
-        };
-        Ok(())
-    }
-
-    fn new_byte_buffer(&mut self, class: &str, data: Vec<u8>, pos: usize, limit: usize, le: bool, scale: usize) -> u32 {
+    pub(crate) fn new_byte_buffer(&mut self, class: &str, data: impl Into<crate::bytes::SharedBytes>, pos: usize, limit: usize, le: bool, scale: usize) -> u32 {
         self.push_object(Object {
-            class: class.to_string(),
-            fields: HashMap::new(),
+            class: class.into(),
+            fields: Default::default(),
             kind: ObjectKind::RustByteBuffer {
-                data,
+                data: data.into(),
                 pos,
                 limit,
                 le,
@@ -10354,351 +12539,6 @@ impl Vm {
             }
             "hashCode" => Ok(Outcome::ReturnInt(if le { 1 } else { 0 })),
             _ => Err(VmError::NoSuchMethod(format!("ByteOrder.{name}"))),
-        }
-    }
-
-    pub(super) fn native_byte_buffer_fn(
-        &mut self,
-        args: &[u32],
-        name: &str,
-        sig: &str,
-        pc: usize,
-    ) -> Result<Outcome, VmError> {
-        match name {
-            "allocate" | "allocateDirect" => {
-                let n = args.first().copied().unwrap_or(0) as i32;
-                if n < 0 {
-                    return Err(VmError::NegativeArraySize(n));
-                }
-                let h = self.new_byte_buffer(
-                    "Ljava/nio/ByteBuffer;",
-                    vec![0; n as usize],
-                    0,
-                    n as usize,
-                    false,
-                    1,
-                );
-                return Ok(Outcome::ReturnObject(h));
-            }
-            "wrap" => {
-                let arr = args.first().copied().unwrap_or(0);
-                let len = self.array_len_checked(arr, pc)?;
-                let mut data: Vec<u8> = Vec::with_capacity(len);
-                for i in 0..len {
-                    data.push(self.array_get(arr, i as i32, pc)? as u8);
-                }
-                let (pos, limit) = if sig == "([BII)Ljava/nio/ByteBuffer;" {
-                    let off = args.get(1).copied().unwrap_or(0) as i32;
-                    let count = args.get(2).copied().unwrap_or(0) as i32;
-                    if off < 0 || count < 0 || off as usize + count as usize > len {
-                        return Err(VmError::IndexOutOfBounds(format!(
-                            "off={off} len={count} array={len}"
-                        )));
-                    }
-                    (off as usize, off as usize + count as usize)
-                } else {
-                    (0, len)
-                };
-                let h = self.new_byte_buffer("Ljava/nio/ByteBuffer;", data, pos, limit, false, 1);
-                return Ok(Outcome::ReturnObject(h));
-            }
-            _ => {}
-        }
-        let receiver = args.first().copied().unwrap_or(0);
-        let (mut data, mut pos, mut limit, mut le, scale) = self.bb_take(receiver, pc)?;
-        let cap_elems = data.len().checked_div(scale).unwrap_or(0);
-        let typed_size = |n: &str| -> usize {
-            match n {
-                "getInt" | "putInt" | "getFloat" | "putFloat" => 4,
-                "getShort" | "putShort" | "getChar" | "putChar" => 2,
-                "getLong" | "putLong" | "getDouble" | "putDouble" => 8,
-                _ => 1,
-            }
-        };
-        let is_get_typed = name.starts_with("get") && typed_size(name) > 1 || name == "getInt" || name == "getShort" || name == "getLong" || name == "getFloat" || name == "getDouble" || name == "getChar";
-        let is_put_typed = name.starts_with("put") && typed_size(name) > 1;
-        match name {
-            "position" => {
-                if sig == "(I)Ljava/nio/ByteBuffer;" || sig.starts_with("(I)L") {
-                    let idx = args.get(1).copied().unwrap_or(0) as i32;
-                    if idx < 0 || idx as usize > limit {
-                        return Err(VmError::IllegalArgument(format!(
-                            "position {idx} > limit {limit}"
-                        )));
-                    }
-                    pos = idx as usize;
-                    self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                    Ok(Outcome::ReturnObject(receiver))
-                } else {
-                    Ok(Outcome::ReturnInt(pos as i32))
-                }
-            }
-            "limit" => {
-                if sig.starts_with("(I)") {
-                    let idx = args.get(1).copied().unwrap_or(0) as i32;
-                    if idx < 0 || idx as usize > cap_elems {
-                        return Err(VmError::IllegalArgument(format!(
-                            "limit {idx} > capacity {cap_elems}"
-                        )));
-                    }
-                    limit = idx as usize;
-                    if pos > limit {
-                        pos = limit;
-                    }
-                    self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                    Ok(Outcome::ReturnObject(receiver))
-                } else {
-                    Ok(Outcome::ReturnInt(limit as i32))
-                }
-            }
-            "capacity" => Ok(Outcome::ReturnInt(cap_elems as i32)),
-            "remaining" => Ok(Outcome::ReturnInt(limit.saturating_sub(pos) as i32)),
-            "hasRemaining" => Ok(Outcome::ReturnInt((pos < limit) as i32)),
-            "hasArray" => Ok(Outcome::ReturnInt(1)),
-            "isReadOnly" | "isDirect" => Ok(Outcome::ReturnInt(0)),
-            "flip" => {
-                limit = pos;
-                pos = 0;
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                Ok(Outcome::ReturnObject(receiver))
-            }
-            "clear" => {
-                pos = 0;
-                limit = cap_elems;
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                Ok(Outcome::ReturnObject(receiver))
-            }
-            "rewind" => {
-                pos = 0;
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                Ok(Outcome::ReturnObject(receiver))
-            }
-            "mark" | "reset" => Ok(Outcome::ReturnVoid),
-            "array" => {
-                let h = self.alloc_array("[B", data.len())?;
-                for (i, b) in data.iter().enumerate() {
-                    self.array_set(h, i as i32, *b as u64, pc)?;
-                }
-                Ok(Outcome::ReturnObject(h))
-            }
-            "order" => {
-                if sig.starts_with("(Ljava/nio/ByteOrder;)") {
-                    let other = args.get(1).copied().unwrap_or(0);
-                    le = matches!(
-                        self.object(other).map(|o| &o.kind),
-                        Some(ObjectKind::RustByteOrder(true))
-                    );
-                    self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                    Ok(Outcome::ReturnObject(receiver))
-                } else {
-                    let h = self.push_object(Object {
-                        class: "Ljava/nio/ByteOrder;".into(),
-                        fields: HashMap::new(),
-                        kind: ObjectKind::RustByteOrder(le),
-                                            marked: false,
-                    });
-                    Ok(Outcome::ReturnObject(h))
-                }
-            }
-            "duplicate" => {
-                let cls = self
-                    .object(receiver)
-                    .map(|o| o.class.clone())
-                    .unwrap_or_else(|| "Ljava/nio/ByteBuffer;".to_string());
-                let h = self.new_byte_buffer(&cls, data, pos, limit, le, scale);
-                Ok(Outcome::ReturnObject(h))
-            }
-            "slice" => {
-                let start = pos * scale;
-                let end = limit * scale;
-                let sub: Vec<u8> = data.get(start..end).map(|s| s.to_vec()).unwrap_or_default();
-                let h = self.new_byte_buffer(
-                    "Ljava/nio/ByteBuffer;",
-                    sub.clone(),
-                    0,
-                    sub.len() / scale.max(1),
-                    le,
-                    scale,
-                );
-                Ok(Outcome::ReturnObject(h))
-            }
-            "asIntBuffer" | "asShortBuffer" | "asLongBuffer" | "asFloatBuffer" | "asDoubleBuffer" | "asCharBuffer" => {
-                let (cls, sc): (&str, usize) = match name {
-                    "asIntBuffer" => ("Ljava/nio/IntBuffer;", 4),
-                    "asShortBuffer" => ("Ljava/nio/ShortBuffer;", 2),
-                    "asLongBuffer" => ("Ljava/nio/LongBuffer;", 8),
-                    "asFloatBuffer" => ("Ljava/nio/FloatBuffer;", 4),
-                    "asDoubleBuffer" => ("Ljava/nio/DoubleBuffer;", 8),
-                    _ => ("Ljava/nio/CharBuffer;", 2),
-                };
-                let lim = data.len() / sc;
-                let h = self.new_byte_buffer(cls, data, 0, lim, le, sc);
-                Ok(Outcome::ReturnObject(h))
-            }
-            "get" if sig == "()B" => {
-                if pos >= limit {
-                    return Err(VmError::BufferUnderflow);
-                }
-                let at = pos * scale;
-                let b = data.get(at).copied().unwrap_or(0);
-                pos += 1;
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                Ok(Outcome::ReturnInt(b as i8 as i32))
-            }
-            "get" => {
-                let dst = args.get(1).copied().unwrap_or(0);
-                let dst_len = self.array_len_checked(dst, pc)?;
-                let (off, count) = if sig == "([BII)I" {
-                    (
-                        args.get(2).copied().unwrap_or(0) as i32,
-                        args.get(3).copied().unwrap_or(0) as i32,
-                    )
-                } else {
-                    (0, dst_len as i32)
-                };
-                if count < 0 || pos + count as usize > limit {
-                    return Err(VmError::BufferUnderflow);
-                }
-                if off < 0 || off as usize + count as usize > dst_len {
-                    return Err(VmError::IndexOutOfBounds(format!(
-                        "off={off} len={count} array={dst_len}"
-                    )));
-                }
-                for k in 0..count as usize {
-                    let b = data.get((pos + k) * scale).copied().unwrap_or(0);
-                    self.array_set(dst, off + k as i32, b as u64, pc)?;
-                }
-                pos += count as usize;
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                if sig == "([BII)I" {
-                    Ok(Outcome::ReturnInt(count))
-                } else {
-                    Ok(Outcome::ReturnVoid)
-                }
-            }
-            "put" if sig == "(B)Ljava/nio/ByteBuffer;" || sig.starts_with("(B)L") => {
-                if pos >= limit {
-                    return Err(VmError::BufferOverflow);
-                }
-                let at = pos * scale;
-                if at >= data.len() {
-                    return Err(VmError::BufferOverflow);
-                }
-                data[at] = args.get(1).copied().unwrap_or(0) as u8;
-                pos += 1;
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                Ok(Outcome::ReturnObject(receiver))
-            }
-            "put" => {
-                let src = args.get(1).copied().unwrap_or(0);
-                let src_len = self.array_len_checked(src, pc)?;
-                let (off, count) = if sig.starts_with("([BII)") {
-                    (
-                        args.get(2).copied().unwrap_or(0) as i32,
-                        args.get(3).copied().unwrap_or(0) as i32,
-                    )
-                } else {
-                    (0, src_len as i32)
-                };
-                if count < 0 || pos + count as usize > limit {
-                    return Err(VmError::BufferOverflow);
-                }
-                if off < 0 || off as usize + count as usize > src_len {
-                    return Err(VmError::IndexOutOfBounds(format!(
-                        "off={off} len={count} array={src_len}"
-                    )));
-                }
-                for k in 0..count as usize {
-                    let b = self.array_get(src, off + k as i32, pc)? as u8;
-                    let at = (pos + k) * scale;
-                    if at < data.len() {
-                        data[at] = b;
-                    }
-                }
-                pos += count as usize;
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                Ok(Outcome::ReturnObject(receiver))
-            }
-            _ if is_get_typed => {
-                let n = typed_size(name);
-                let absolute = sig.starts_with("(I)");
-                let elem = if absolute {
-                    args.get(1).copied().unwrap_or(0) as i32
-                } else {
-                    pos as i32
-                };
-                let at = elem as usize * scale;
-                if elem < 0 || at + n > limit * scale {
-                    if absolute {
-                        return Err(VmError::IndexOutOfBounds(format!(
-                            "index {elem} out of bounds"
-                        )));
-                    }
-                    return Err(VmError::BufferUnderflow);
-                }
-                let v = read_u(&data, at, n, le);
-                if !absolute {
-                    pos += n / scale.max(1);
-                    self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                }
-                Ok(match name {
-                    "getLong" => Outcome::ReturnWide(v as i64),
-                    "getDouble" => Outcome::ReturnWide(v as i64),
-                    "getFloat" => Outcome::ReturnInt(v as u32 as i32),
-                    "getShort" => Outcome::ReturnInt(v as u16 as i16 as i32),
-                    _ => Outcome::ReturnInt(v as u32 as i32),
-                })
-            }
-            _ if is_put_typed => {
-                let n = typed_size(name);
-                let absolute = sig.starts_with("(I") && !sig.starts_with("(I)");
-                let (elem, value): (usize, u64) = if absolute {
-                    let idx = args.get(1).copied().unwrap_or(0) as i32;
-                    if idx < 0 {
-                        return Err(VmError::IndexOutOfBounds(format!("index {idx}")));
-                    }
-                    let v: u64 = match name {
-                        "putLong" => wide_arg(args, 2) as u64,
-                        "putDouble" => wide_arg(args, 2) as u64,
-                        _ => args.get(2).copied().unwrap_or(0) as u64,
-                    };
-                    (idx as usize, v)
-                } else {
-                    let v: u64 = match name {
-                        "putLong" => wide_arg(args, 1) as u64,
-                        "putDouble" => wide_arg(args, 1) as u64,
-                        _ => args.get(1).copied().unwrap_or(0) as u64,
-                    };
-                    (pos, v)
-                };
-                let at = elem * scale;
-                if at + n > limit * scale || at + n > data.len() {
-                    if absolute {
-                        return Err(VmError::IndexOutOfBounds(format!(
-                            "index {elem} out of bounds"
-                        )));
-                    }
-                    return Err(VmError::BufferOverflow);
-                }
-                write_u(&mut data, at, n, le, value);
-                if !absolute {
-                    pos += n / scale.max(1);
-                }
-                self.bb_store(receiver, data, pos, limit, le, scale, pc)?;
-                Ok(Outcome::ReturnObject(receiver))
-            }
-            "toString" => {
-                let cls = self
-                    .object(receiver)
-                    .map(|o| o.class.clone())
-                    .unwrap_or_else(|| "Ljava/nio/ByteBuffer;".to_string());
-                let name_part = cls.trim_start_matches('L').trim_end_matches(';').replace('/', ".");
-                let h = self.alloc_string(&format!(
-                    "{name_part}[pos={pos} lim={limit} cap={cap_elems}]"
-                ));
-                Ok(Outcome::ReturnObject(h))
-            }
-            _ => Err(VmError::NoSuchMethod(format!("ByteBuffer.{name}"))),
         }
     }
 
@@ -10780,7 +12620,9 @@ impl Vm {
 
     fn param_descs_from_class_array(&self, arr_h: u32, pc: usize) -> Result<Vec<String>, VmError> {
         if arr_h == 0 {
-            return Err(VmError::NullPointer { pc });
+            // Class.getMethod(name, null) / getConstructor(null):
+            // libcore treats a null parameter-type array as empty.
+            return Ok(Vec::new());
         }
         let len = self.array_len_checked(arr_h, pc)?;
         let mut out = Vec::with_capacity(len);
@@ -10797,14 +12639,14 @@ impl Vm {
         Ok(out)
     }
 
-    fn alloc_reflect_method(&mut self, class_desc: &str, name: &str, sig: &str, is_ctor: bool) -> u32 {
+    pub(crate) fn alloc_reflect_method(&mut self, class_desc: &str, name: &str, sig: &str, is_ctor: bool) -> u32 {
         self.push_object(Object {
             class: if is_ctor {
                 "Ljava/lang/reflect/Constructor;".into()
             } else {
                 "Ljava/lang/reflect/Method;".into()
             },
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustReflectMethod {
                 class_desc: class_desc.to_string(),
                 name: name.to_string(),
@@ -10818,7 +12660,7 @@ impl Vm {
     fn alloc_reflect_field(&mut self, class_desc: &str, name: &str, type_desc: &str) -> u32 {
         self.push_object(Object {
             class: "Ljava/lang/reflect/Field;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustReflectField {
                 class_desc: class_desc.to_string(),
                 name: name.to_string(),
@@ -10837,7 +12679,7 @@ impl Vm {
         Ok(arr)
     }
 
-    fn unpack_reflect_args(&self, params: &[String], elems: &[u32]) -> Vec<u32> {
+    pub(crate) fn unpack_reflect_args(&self, params: &[String], elems: &[u32]) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         for (i, ty) in params.iter().enumerate() {
             let h = elems.get(i).copied().unwrap_or(0);
@@ -10885,7 +12727,20 @@ impl Vm {
         out
     }
 
-    fn box_for_type(&mut self, word: u32, ty: &str) -> u32 {
+    /// Constructores de una clase. Las excepciones del sistema los tienen todos
+    /// en Throwable, pero cada una declara los suyos.
+    pub(crate) fn public_ctors(&self, desc: &str) -> Vec<MethodInfo> {
+        let mut at = desc.to_string();
+        while let Some(info) = self.classes.get(&at) {
+            let own: Vec<MethodInfo> = info.methods.iter().filter(|m| m.name == "<init>").cloned().collect();
+            let Some(up) = info.superclass.clone().filter(|_| own.is_empty() && self.classes.dex_id(&at).is_none()) else { return own };
+            if up == "Ljava/lang/Object;" { return own; }
+            at = up;
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn box_for_type(&mut self, word: u32, ty: &str) -> u32 {
         let (class, kind): (&str, ObjectKind) = match ty {
             "B" => ("Ljava/lang/Byte;", ObjectKind::BoxedByte(word as i8)),
             "S" => ("Ljava/lang/Short;", ObjectKind::BoxedShort(word as i16)),
@@ -10904,13 +12759,13 @@ impl Vm {
         };
         self.push_object(Object {
             class: class.into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind,
             marked: false,
         })
     }
 
-    fn field_is_static(&self, declaring: &str, name: &str, ty: &str) -> bool {
+    pub(crate) fn field_is_static(&self, declaring: &str, name: &str, ty: &str) -> bool {
         self.classes
             .get(declaring)
             .is_some_and(|info| {
@@ -10991,6 +12846,36 @@ impl Vm {
         Ok(())
     }
 
+    /// Wide field through Unsafe/updaters: low word under the field
+    /// key, high word under `<name>#hi` (same convention as
+    /// iget-wide). Truncating to 32 bits corrupted packed-long
+    /// state (kotlinx WorkQueue head/tail) and made its segment
+    /// expand exponentially.
+    pub(crate) fn field_read_wide(&self, declaring: &str, name: &str, ty: &str, target: u32, pc: usize)
+        -> Result<i64, VmError> {
+        if self.field_is_static(declaring, name, ty) {
+            let key = (declaring.to_string(), name.to_string(), ty.to_string());
+            if let Some(v) = self.statics_wide.get(&key) {
+                return Ok(*v as i64);
+            }
+        }
+        let lo = self.field_read_word(declaring, name, ty, target, pc)? as u64;
+        let hi = self.field_read_word(declaring, &format!("{name}#hi"), ty, target, pc)? as u64;
+        Ok(((hi << 32) | lo) as i64)
+    }
+
+    pub(crate) fn field_write_wide(&mut self, declaring: &str, name: &str, ty: &str, target: u32, value: i64, pc: usize)
+        -> Result<(), VmError> {
+        if self.field_is_static(declaring, name, ty) {
+            let key = (declaring.to_string(), name.to_string(), ty.to_string());
+            self.statics_wide.insert(key.clone(), value as u64);
+            self.statics.insert(key, value as u32);
+            return Ok(());
+        }
+        self.field_write_word(declaring, name, ty, target, value as u32, pc)?;
+        self.field_write_word(declaring, &format!("{name}#hi"), ty, target, (value >> 32) as u32, pc)
+    }
+
     pub(super) fn native_class_reflect_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
         let desc = self.class_receiver_desc(args, pc, name)?;
         match name {
@@ -11009,9 +12894,10 @@ impl Vm {
                             .cloned()
                     })
                     .ok_or_else(|| VmError::Instantiation(desc.clone()))?;
-                self.exec_method(&method, "()V", &[obj], pc)?;
+                self.exec_method("", &method, "()V", &[obj], pc)?;
                 Ok(Outcome::ReturnObject(obj))
             }
+            "desiredAssertionStatus" => Ok(Outcome::ReturnInt(0)),
             "isPrimitive" => Ok(Outcome::ReturnInt(
                 (desc.len() == 1 && "ZBSIJCDF".contains(&desc)) as i32,
             )),
@@ -11027,7 +12913,41 @@ impl Vm {
                 let h = self.alloc_string(base);
                 Ok(Outcome::ReturnObject(h))
             }
-            "getClassLoader" => Ok(Outcome::ReturnObject(0)),
+            // Solo los tipos primitivos carecen de cargador en Android.
+            "getClassLoader" => {
+                let elem = desc.trim_start_matches('[');
+                if elem.len() == 1 { return Ok(Outcome::ReturnObject(0)); }
+                let engine = self.is_web_engine_class(elem);
+                Ok(Outcome::ReturnObject(self.class_loader(engine)?))
+            }
+            "getResource" => {
+                let n = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+                let full = match n.strip_prefix('/') {
+                    Some(r) => r.to_string(),
+                    None => match desc.trim_start_matches('L').rsplit_once('/') {
+                        Some((dir, _)) => format!("{dir}/{n}"),
+                        None => n,
+                    },
+                };
+                Ok(Outcome::ReturnObject(self.resource_url(&full)?))
+            }
+            "getPackage" => {
+                let dotted = dotted_class_name(&desc);
+                let pkg = dotted.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default();
+                if pkg.is_empty() { return Ok(Outcome::ReturnObject(0)); }
+                let h = self.alloc_object("Ljava/lang/Package;")?;
+                let name_h = self.alloc_string(&pkg);
+                self.set_obj_field(h, "Ljava/lang/Package;", "name", "Ljava/lang/String;", name_h);
+                Ok(Outcome::ReturnObject(h))
+            }
+            "getCanonicalName" => {
+                let h = self.alloc_string(&dotted_class_name(&desc));
+                Ok(Outcome::ReturnObject(h))
+            }
+            "isArray" => Ok(Outcome::ReturnInt(desc.starts_with('[') as i32)),
+            "isInterface" => Ok(Outcome::ReturnInt(0)),
+            "getModifiers" => Ok(Outcome::ReturnInt(1)),
+            "getDeclaringClass" | "getEnclosingClass" | "getEnclosingMethod" | "getEnclosingConstructor" => Ok(Outcome::ReturnObject(0)),
             "getComponentType" => {
                 if let Some(component) = desc.strip_prefix('[') {
                     let h = self.class_object_for(component)?;
@@ -11046,18 +12966,7 @@ impl Vm {
                     return Err(VmError::NullPointer { pc });
                 }
                 let other = self.class_receiver_desc(&[other_h], pc, name)?;
-                let mut cur = Some(other.clone());
-                let mut found = false;
-                while let Some(cname) = cur {
-                    if cname == desc {
-                        found = true;
-                        break;
-                    }
-                    cur = self
-                        .classes
-                        .get(&cname)
-                        .and_then(|info| info.superclass.clone());
-                }
+                let found = self.class_assignable(&other, &desc);
                 Ok(Outcome::ReturnInt(found as i32))
             }
             "getMethod" | "getDeclaredMethod" => {
@@ -11066,7 +12975,12 @@ impl Vm {
                 let declared_only = name.starts_with("getDeclared");
                 let (declaring, method) = self
                     .find_declaring_method(&desc, &mname, Some(&params), declared_only)
-                    .ok_or_else(|| VmError::NoSuchMethod(format!("{desc}.{mname}")))?;
+                    .ok_or_else(|| {
+                        self.log_framework(format!(
+                            "reflexión: {desc}.{mname}({params:?}) no encontrado"
+                        ));
+                        VmError::NoSuchMethod(format!("{desc}.{mname}"))
+                    })?;
                 let h = self.alloc_reflect_method(&declaring, &method.name, &method.signature, false);
                 Ok(Outcome::ReturnObject(h))
             }
@@ -11096,21 +13010,15 @@ impl Vm {
                         let h = self.alloc_reflect_method(&desc, "<init>", &sig, true);
                         Ok(Outcome::ReturnObject(h))
                     }
-                    None => Err(VmError::NoSuchMethod(format!("{desc}.<init>"))),
+                    None => {
+                        self.log_framework(format!("reflexión: {desc}.<init>({params:?}) no encontrado; ctors={:?}",
+                            self.classes.get(&desc).map(|i| i.methods.iter().filter(|m| m.name=="<init>").map(|m| m.signature.clone()).collect::<Vec<_>>())));
+                        Err(VmError::NoSuchMethod(format!("{desc}.<init>")))
+                    }
                 }
             }
             "getConstructors" | "getDeclaredConstructors" => {
-                let ctors: Vec<MethodInfo> = self
-                    .classes
-                    .get(&desc)
-                    .map(|info| {
-                        info.methods
-                            .iter()
-                            .filter(|m| m.name == "<init>")
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let ctors = self.public_ctors(&desc);
                 let arr = self.alloc_array("[Ljava/lang/reflect/Constructor;", ctors.len())?;
                 for (i, m) in ctors.iter().enumerate() {
                     let h = self.alloc_reflect_method(&desc, "<init>", &m.signature, true);
@@ -11128,7 +13036,12 @@ impl Vm {
                         let h = self.alloc_reflect_field(declaring, &fname, &ty);
                         Ok(Outcome::ReturnObject(h))
                     }
-                    None => Err(VmError::NoSuchField(fname)),
+                    None => {
+                        self.log_framework(format!(
+                            "reflexión: campo {desc}.{fname} no encontrado"
+                        ));
+                        Err(VmError::NoSuchField(fname))
+                    }
                 }
             }
             "getFields" | "getDeclaredFields" => {
@@ -11171,15 +13084,18 @@ impl Vm {
                 let is_static = self
                     .find_method(&declaring, &mname, &sig)
                     .is_some_and(|m| m.access_flags & 0x0008 != 0);
+                let ret = sig_return_desc(&sig);
                 if is_static {
-                    self.call_static_sig(&declaring, &mname, &sig, &unpacked)
+                    let r = self.call_static_sig(&declaring, &mname, &sig, &unpacked)?;
+                    Ok(self.box_outcome(r, &ret))
                 } else {
                     if target == 0 {
                         return Err(VmError::NullPointer { pc });
                     }
                     let mut full = vec![target];
                     full.extend(unpacked);
-                    self.call_instance(target, &mname, &sig, &full)
+                    let r = self.call_instance(target, &mname, &sig, &full)?;
+                    Ok(self.box_outcome(r, &ret))
                 }
             }
             "newInstance" => {
@@ -11226,6 +13142,35 @@ impl Vm {
                 let h = self.class_object_for(&declaring)?;
                 Ok(Outcome::ReturnObject(h))
             }
+            "getAnnotation" => {
+                self.log_framework(format!(
+                    "Method.getAnnotation en {declaring}->{mname}: anotaciones no leídas del dex todavía (null)"
+                ));
+                Ok(Outcome::ReturnObject(0))
+            }
+            "getAnnotations" | "getDeclaredAnnotations" => {
+                let arr = self.alloc_array("[Ljava/lang/annotation/Annotation;", 0)?;
+                Ok(Outcome::ReturnObject(arr))
+            }
+            "isAnnotationPresent" => Ok(Outcome::ReturnInt(0)),
+            "getGenericReturnType" | "getGenericParameterTypes" => {
+                self.log_framework(format!(
+                    "Method.{name} en {declaring}->{mname}: tipos genéricos no implementados (null)"
+                ));
+                Ok(Outcome::ReturnObject(0))
+            }
+            "toString" => {
+                let h = self.alloc_string(&format!("{declaring}->{mname}{sig}"));
+                Ok(Outcome::ReturnObject(h))
+            }
+            "setAccessible" => Ok(Outcome::ReturnVoid),
+            "isAccessible" => Ok(Outcome::ReturnInt(1)),
+            "getModifiers" => Ok(Outcome::ReturnInt(
+                self.find_method(&declaring, &mname, &sig)
+                    .map(|m| m.access_flags as i32)
+                    .unwrap_or(1),
+            )),
+            "isSynthetic" | "isVarArgs" => Ok(Outcome::ReturnInt(0)),
             _ => Err(VmError::NoSuchMethod(format!("reflect.{name}"))),
         }
     }
@@ -11241,6 +13186,14 @@ impl Vm {
             _ => return Err(VmError::BadHandle { handle: receiver, pc }),
         };
         match name {
+            "setAccessible" => return Ok(Outcome::ReturnVoid),
+            "isAccessible" => return Ok(Outcome::ReturnInt(1)),
+            "getModifiers" => return Ok(Outcome::ReturnInt(1)),
+            "isSynthetic" | "isEnumConstant" => return Ok(Outcome::ReturnInt(0)),
+            "toString" => {
+                let h = self.alloc_string(&format!("{declaring}->{fname}:{ty}"));
+                return Ok(Outcome::ReturnObject(h));
+            }
             "getName" => {
                 let h = self.alloc_string(&fname);
                 Ok(Outcome::ReturnObject(h))
@@ -11338,7 +13291,7 @@ impl Vm {
                 if self.default_locale == 0 {
                     let h = self.push_object(Object {
                         class: "Ljava/util/Locale;".into(),
-                        fields: HashMap::new(),
+                        fields: Default::default(),
                         kind: ObjectKind::RustLocale {
                             lang: "en".into(),
                             country: "US".into(),
@@ -11349,6 +13302,19 @@ impl Vm {
                     self.default_locale = h;
                 }
                 Ok(Outcome::ReturnObject(self.default_locale))
+            }
+            "forLanguageTag" => {
+                let tag = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
+                let mut parts = tag.split(['-', '_']);
+                let lang = parts.next().unwrap_or("").to_lowercase();
+                let country = parts.next().unwrap_or("").to_uppercase();
+                let h = self.push_object(Object {
+                    class: "Ljava/util/Locale;".into(),
+                    fields: Default::default(),
+                    kind: ObjectKind::RustLocale { lang, country, variant: String::new() },
+                    marked: false,
+                });
+                Ok(Outcome::ReturnObject(h))
             }
             "setDefault" => {
                 self.default_locale = args.first().copied().unwrap_or(0);
@@ -11370,6 +13336,19 @@ impl Vm {
                 let receiver = args.first().copied().unwrap_or(0);
                 let (lang, country, variant) = self.locale_parts(receiver).unwrap_or_default();
                 match name {
+                    "toLanguageTag" => {
+                        let tag = if country.is_empty() { lang.clone() } else { format!("{lang}-{country}") };
+                        let h = self.alloc_string(&tag);
+                        Ok(Outcome::ReturnObject(h))
+                    }
+                    "getScript" | "getISO3Language" | "getISO3Country" => {
+                        let h = self.alloc_string("");
+                        Ok(Outcome::ReturnObject(h))
+                    }
+                    "getDisplayName" => {
+                        let h = self.alloc_string(&lang);
+                        Ok(Outcome::ReturnObject(h))
+                    }
                     "getLanguage" | "getDisplayLanguage" => {
                         let h = self.alloc_string(&lang);
                         Ok(Outcome::ReturnObject(h))
@@ -11636,7 +13615,7 @@ impl Vm {
                 if source == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                elems = self.collection_elems_snapshot(source).unwrap_or_default();
+                elems = self.collection_elems_snapshot_mut(source).unwrap_or_default();
                 if is_vec {
                     capacity = elems.len();
                 }
@@ -11657,8 +13636,8 @@ impl Vm {
 
     fn alloc_wrapper(&mut self, class: &str, target: u32, kind: WrapKind) -> u32 {
         self.push_object(Object {
-            class: class.to_string(),
-            fields: HashMap::new(),
+            class: class.into(),
+            fields: Default::default(),
             kind: ObjectKind::RustWrappedCollection { target, kind },
                     marked: false,
         })
@@ -11697,7 +13676,7 @@ impl Vm {
                 let list = args.first().copied().unwrap_or(0);
                 let key = args.get(1).copied().unwrap_or(0);
                 if list == 0 { return Err(VmError::NullPointer { pc }); }
-                let n = self.collection_len(list).unwrap_or(0);
+                let n = self.any_len(list)?;
                 if n == 0 { return Ok(Outcome::ReturnInt(-1)); }
                 let random_access = self.is_instance(list, "Ljava/util/RandomAccess;");
                 if random_access {
@@ -11708,7 +13687,12 @@ impl Vm {
                     while low <= high {
                         mid = (low + high) >> 1;
                         let elem = self.call_instance(list, "get", "(I)Ljava/lang/Object;", &[list, mid as u32]).ok().and_then(|o| match o { Outcome::ReturnObject(h)=>Some(h), _=>None }).unwrap_or(0);
-                        let cmp = self.call_instance(elem, "compareTo", "(Ljava/lang/Object;)I", &[elem, key]).ok().and_then(|o| match o { Outcome::ReturnInt(v)=>Some(v), _=>None }).unwrap_or(0);
+                        let comparator = args.get(2).copied().unwrap_or(0);
+                        let cmp = if comparator != 0 {
+                            self.call_instance(comparator, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", &[comparator, elem, key]).ok().and_then(|o| match o { Outcome::ReturnInt(v)=>Some(v), _=>None }).unwrap_or(0)
+                        } else {
+                            self.call_instance(elem, "compareTo", "(Ljava/lang/Object;)I", &[elem, key]).ok().and_then(|o| match o { Outcome::ReturnInt(v)=>Some(v), _=>None }).unwrap_or(0)
+                        };
                         let r = -cmp;
                         if r > 0 { low = mid + 1; }
                         else if r == 0 { return Ok(Outcome::ReturnInt(mid)); }
@@ -11721,7 +13705,12 @@ impl Vm {
                     let it = self.call_instance(list, "listIterator", "()Ljava/util/ListIterator;", &[list]).ok().and_then(|o| match o { Outcome::ReturnObject(h)=>Some(h), _=>None }).unwrap_or(0);
                     while self.call_instance(it, "hasNext", "()Z", &[it]).ok().map(|o| matches!(o, Outcome::ReturnInt(1))).unwrap_or(false) {
                         let elem = self.call_instance(it, "next", "()Ljava/lang/Object;", &[it]).ok().and_then(|o| match o { Outcome::ReturnObject(h)=>Some(h), _=>None }).unwrap_or(0);
-                        let cmp = self.call_instance(elem, "compareTo", "(Ljava/lang/Object;)I", &[elem, key]).ok().and_then(|o| match o { Outcome::ReturnInt(v)=>Some(v), _=>None }).unwrap_or(0);
+                        let comparator = args.get(2).copied().unwrap_or(0);
+                        let cmp = if comparator != 0 {
+                            self.call_instance(comparator, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", &[comparator, elem, key]).ok().and_then(|o| match o { Outcome::ReturnInt(v)=>Some(v), _=>None }).unwrap_or(0)
+                        } else {
+                            self.call_instance(elem, "compareTo", "(Ljava/lang/Object;)I", &[elem, key]).ok().and_then(|o| match o { Outcome::ReturnInt(v)=>Some(v), _=>None }).unwrap_or(0)
+                        };
                         let r = -cmp;
                         if r <= 0 {
                             if r == 0 {
@@ -11742,7 +13731,7 @@ impl Vm {
             "shuffle" => {
                 let list = args.first().copied().unwrap_or(0);
                 if list == 0 { return Err(VmError::NullPointer { pc }); }
-                let n = self.collection_len(list).unwrap_or(0);
+                let n = self.any_len(list)?;
                 let mut arr: Vec<u32> = (0..n).filter_map(|i| self.call_instance(list, "get", "(I)Ljava/lang/Object;", &[list, i as u32]).ok().and_then(|o| match o { Outcome::ReturnObject(h)=>Some(h), _=>None })).collect();
                 for i in (1..n).rev() {
                     let r = self.next_rng_u64();
@@ -11757,7 +13746,7 @@ impl Vm {
             "sort" => {
                 let list = args.first().copied().unwrap_or(0);
                 if list == 0 { return Err(VmError::NullPointer { pc }); }
-                let n = self.collection_len(list).unwrap_or(0);
+                let n = self.any_len(list)?;
                 let arr = self.alloc_array("[Ljava/lang/Object;", n)?;
                 for i in 0..n {
                     let v = self.call_instance(list, "get", "(I)Ljava/lang/Object;", &[list, i as u32]).ok().and_then(|o| match o { Outcome::ReturnObject(h)=>Some(h), _=>None }).unwrap_or(0);
@@ -11790,7 +13779,7 @@ impl Vm {
                 if coll == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let items = self.collection_elems_snapshot(coll).unwrap_or_default();
+                let items = self.collection_elems_snapshot_mut(coll).unwrap_or_default();
                 if items.is_empty() {
                     return Err(VmError::NoSuchMethod(
                         "Collections.min/max on empty collection".into(),
@@ -11827,10 +13816,10 @@ impl Vm {
                 if coll == 0 || target == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let items = self.collection_elems_snapshot(coll).unwrap_or_default();
+                let items = self.collection_elems_snapshot_mut(coll).unwrap_or_default();
                 let n = items
                     .iter()
-                    .filter(|&&h| self.key_equals(h, target))
+                    .filter(|&&h| self.key_equals_mut(h, target, pc))
                     .count() as i32;
                 return Ok(Outcome::ReturnInt(n));
             }
@@ -11840,9 +13829,9 @@ impl Vm {
                 if a == 0 || b == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let ea = self.collection_elems_snapshot(a).unwrap_or_default();
-                let eb = self.collection_elems_snapshot(b).unwrap_or_default();
-                let dis = !ea.iter().any(|&h| eb.iter().any(|&k| self.key_equals(h, k)));
+                let ea = self.collection_elems_snapshot_mut(a).unwrap_or_default();
+                let eb = self.collection_elems_snapshot_mut(b).unwrap_or_default();
+                let dis = !ea.iter().any(|&h| eb.iter().any(|&k| self.key_equals_mut(h, k, pc)));
                 return Ok(Outcome::ReturnInt(dis as i32));
             }
             "singletonList" | "nCopies" => {
@@ -11897,8 +13886,8 @@ impl Vm {
                 if dest == 0 || src == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let n = self.collection_len(src).unwrap_or(0);
-                let dn = self.collection_len(dest).unwrap_or(0);
+                let n = self.any_len(src)?;
+                let dn = self.any_len(dest)?;
                 if dn < n {
                     return Err(VmError::IndexOutOfBounds(
                         "copy destination too small".into(),
@@ -11928,7 +13917,7 @@ impl Vm {
                 if list == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let n = self.collection_len(list).unwrap_or(0);
+                let n = self.any_len(list)?;
                 for i in 0..n {
                     let _ = self.call_instance(
                         list,
@@ -11976,7 +13965,7 @@ impl Vm {
                 if list == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let n = self.collection_len(list).unwrap_or(0);
+                let n = self.any_len(list)?;
                 let mut items: Vec<u32> = (0..n)
                     .filter_map(|i| {
                         self.call_instance(list, "get", "(I)Ljava/lang/Object;", &[list, i as u32])
@@ -12015,7 +14004,7 @@ impl Vm {
                 if list == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let n = self.collection_len(list).unwrap_or(0);
+                let n = self.any_len(list)?;
                 let mut changed = false;
                 for i in 0..n {
                     let v = self
@@ -12026,7 +14015,7 @@ impl Vm {
                             _ => None,
                         })
                         .unwrap_or(0);
-                    if self.key_equals(v, old) {
+                    if self.key_equals_mut(v, old, pc) {
                         let _ = self.call_instance(
                             list,
                             "set",
@@ -12044,8 +14033,8 @@ impl Vm {
                 if src == 0 || target == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let sn = self.collection_len(src).unwrap_or(0);
-                let tn = self.collection_len(target).unwrap_or(0);
+                let sn = self.any_len(src)?;
+                let tn = self.any_len(target)?;
                 let s: Vec<u32> = (0..sn)
                     .filter_map(|i| {
                         self.call_instance(src, "get", "(I)Ljava/lang/Object;", &[src, i as u32])
@@ -12073,7 +14062,7 @@ impl Vm {
                 if name == "indexOfSubList" {
                     let mut i = 0usize;
                     while i + tn <= sn {
-                        if s[i..i + tn].iter().zip(&t).all(|(a, b)| self.key_equals(*a, *b)) {
+                        if s[i..i + tn].iter().zip(&t).all(|(a, b)| self.key_equals_mut(*a, *b, pc)) {
                             result = i as i32;
                             break;
                         }
@@ -12083,7 +14072,7 @@ impl Vm {
                     let mut i = (sn - tn) as isize;
                     while i >= 0 {
                         let st = i as usize;
-                        if s[st..st + tn].iter().zip(&t).all(|(a, b)| self.key_equals(*a, *b)) {
+                        if s[st..st + tn].iter().zip(&t).all(|(a, b)| self.key_equals_mut(*a, *b, pc)) {
                             result = i as i32;
                             break;
                         }
@@ -12278,6 +14267,7 @@ impl Vm {
         &mut self,
         args: &[u32],
         name: &str,
+        sig: &str,
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
@@ -12293,13 +14283,22 @@ impl Vm {
                 return Err(VmError::IndexOutOfBounds(String::new()));
             }
             let slice: Vec<u32> = items[from as usize..to as usize].to_vec();
+            // A view (List.subList contract): structural changes write
+            // through to the backing list at offset `from` (Compose's
+            // slot table does subList(a, b).clear()).
+            let mut fields = crate::object::FieldMap::default();
+            fields.insert((SUBLIST.into(), "a2:parent".into(), "Ljava/util/List;".into()), receiver);
+            fields.insert((SUBLIST.into(), "a2:from".into(), "I".into()), from as u32);
             let h = self.push_object(Object {
-                class: "Ljava/util/AbstractList$SubList;".into(),
-                fields: HashMap::new(),
+                class: SUBLIST.into(),
+                fields,
                 kind: ObjectKind::RustCollectionView(slice),
                             marked: false,
             });
             return Ok(Outcome::ReturnObject(h));
+        }
+        if matches!(name, "add" | "set" | "remove" | "addAll" | "clear") {
+            return self.sublist_write(receiver, args, name, sig, pc);
         }
         let items = self.collection_elems_snapshot(receiver).unwrap_or_default();
         match name {
@@ -12307,7 +14306,7 @@ impl Vm {
             "isEmpty" => Ok(Outcome::ReturnInt(items.is_empty() as i32)),
             "contains" => {
                 let target = args.get(1).copied().unwrap_or(0);
-                let found = items.iter().any(|h| self.key_equals(*h, target));
+                let found = items.iter().any(|h| self.key_equals_mut(*h, target, pc));
                 Ok(Outcome::ReturnInt(found as i32))
             }
             "get" => {
@@ -12323,21 +14322,18 @@ impl Vm {
             }
             "indexOf" => {
                 let target = args.get(1).copied().unwrap_or(0);
-                let pos = items.iter().position(|h| self.key_equals(*h, target));
+                let pos = items.iter().position(|h| self.key_equals_mut(*h, target, pc));
                 Ok(Outcome::ReturnInt(pos.map(|i| i as i32).unwrap_or(-1)))
             }
             "lastIndexOf" => {
                 let target = args.get(1).copied().unwrap_or(0);
-                let pos = items.iter().rposition(|h| self.key_equals(*h, target));
+                let pos = items.iter().rposition(|h| self.key_equals_mut(*h, target, pc));
                 Ok(Outcome::ReturnInt(pos.map(|i| i as i32).unwrap_or(-1)))
             }
             "iterator" => Ok(Outcome::ReturnObject(self.new_iterator(items))),
             "toArray" => {
-                let arr = self.alloc_array("[Ljava/lang/Object;", items.len())?;
-                for (i, h) in items.iter().enumerate() {
-                    self.array_set(arr, i as i32, *h as u64, pc)?;
-                }
-                Ok(Outcome::ReturnObject(arr))
+                let dst = if args.len() >= 2 { Some(args[1]) } else { None };
+                Ok(Outcome::ReturnObject(self.elems_to_array(&items, dst, pc)?))
             }
             _ => Err(VmError::NoSuchMethod(format!("SubList.{name}"))),
         }
@@ -12346,16 +14342,14 @@ impl Vm {
     pub(super) fn native_map_init_from(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let entries: Vec<(u32, u32)> = if args.len() > 1 && args[1] != 0 {
-            match self.object(args[1]).map(|o| &o.kind) {
-                Some(ObjectKind::RustHashMap(v)) => v.clone(),
-                _ => Vec::new(),
-            }
+            self.any_map_entries(args[1])?
         } else {
             Vec::new()
         };
         if self.is_hashtable(receiver) && entries.iter().any(|(k, v)| *k == 0 || *v == 0) {
             return Err(VmError::NullPointer { pc });
         }
+        self.map_index.remove(&receiver);
         let obj = self
             .heap
             .get_mut(receiver.wrapping_sub(1) as usize)
@@ -12757,6 +14751,7 @@ impl Vm {
                 if receiver == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
+                self.map_index.remove(&receiver);
                 if let Some(obj) = self.heap.get_mut((receiver - 1) as usize) {
                     if matches!(obj.kind, ObjectKind::Ordinary) {
                         obj.kind = ObjectKind::RustHashMap(Vec::new());
@@ -12876,11 +14871,12 @@ impl Vm {
     pub(super) fn native_hashtable_contains_value(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let target = args.get(1).copied().unwrap_or(0);
-        if target == 0 {
+        // Solo Hashtable prohíbe los nulos.
+        if target == 0 && !self.object_class(receiver).is_some_and(|c| c.contains("HashMap")) {
             return Err(VmError::NullPointer { pc });
         }
         let entries: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
-        let found = entries.iter().any(|(_, v)| self.key_equals(*v, target));
+        let found = entries.iter().any(|(_, v)| self.key_equals_mut(*v, target, pc));
         Ok(Outcome::ReturnInt(found as i32))
     }
 
@@ -12889,9 +14885,13 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let items = self.collection_elems_snapshot(receiver).unwrap_or_default();
         let target = args.get(1).copied().unwrap_or(0);
-        let found = items.iter().any(|h| self.key_equals(*h, target));
+        // keySet().contains(k) es containsKey(k), con el criterio del mapa.
+        if let Some((map, true)) = self.view_map(receiver) {
+            return self.call_instance(map, "containsKey", "(Ljava/lang/Object;)Z", &[map, target]);
+        }
+        let items = self.collection_elems_snapshot_mut(receiver).unwrap_or_default();
+        let found = items.iter().any(|h| self.key_equals_mut(*h, target, pc));
         Ok(Outcome::ReturnInt(found as i32))
     }
 
@@ -12900,7 +14900,10 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let items = self.collection_elems_snapshot(receiver).unwrap_or_default();
+        let items = match self.collection_elems_snapshot(receiver) {
+            Some(v) => v,
+            None => self.app_list_elems(receiver)?,
+        };
         let parent = match self.object(receiver).map(|o| &o.kind) {
             Some(
                 ObjectKind::RustArrayList(_)
@@ -12909,6 +14912,7 @@ impl Vm {
                 | ObjectKind::RustTreeSet { .. }
                 | ObjectKind::RustHashMap(_),
             ) => Some(receiver),
+            Some(ObjectKind::RustCollectionView(_)) if self.view_map(receiver).is_some() => Some(receiver),
             Some(ObjectKind::RustEntrySet(_)) => self.object(receiver).and_then(|o| {
                 o.fields
                     .get(&(
@@ -12970,12 +14974,12 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let items = self.collection_elems_snapshot(receiver).unwrap_or_default();
+        let items = self.collection_elems_snapshot_mut(receiver).unwrap_or_default();
         let target = args.get(1).copied().unwrap_or(0);
         let found = if last {
-            items.iter().rposition(|h| self.key_equals(*h, target))
+            items.iter().rposition(|h| self.key_equals_mut(*h, target, pc))
         } else {
-            items.iter().position(|h| self.key_equals(*h, target))
+            items.iter().position(|h| self.key_equals_mut(*h, target, pc))
         };
         Ok(Outcome::ReturnInt(found.map(|i| i as i32).unwrap_or(-1)))
     }
@@ -12990,12 +14994,16 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let elems = self.collection_elems_snapshot(receiver).unwrap_or_default();
+        // App collections (no Rust kind) are read through size/get or
+        // their own iterator(), as AbstractCollection.toArray does.
+        let elems = self.collection_elems_snapshot_mut(receiver).unwrap_or_default();
         if sig.starts_with("([") {
             let dst = args.get(1).copied().unwrap_or(0);
             let dst_len = self.array_len_checked(dst, pc)?;
             if dst_len < elems.len() {
-                let h = self.alloc_array("[Ljava/lang/Object;", elems.len())?;
+                // Java: a new array of the *runtime type* of dst (T[]).
+                let ty = self.object_class(dst).unwrap_or("[Ljava/lang/Object;").to_string();
+                let h = self.alloc_array(&ty, elems.len())?;
                 for (i, e) in elems.iter().enumerate() {
                     self.array_set(h, i as i32, *e as u64, pc)?;
                 }
@@ -13024,7 +15032,7 @@ impl Vm {
         }
         let target = args.get(1).copied().unwrap_or(0);
         let items = self.collection_elems_snapshot(receiver).unwrap_or_default();
-        let pos = items.iter().position(|h| self.key_equals(*h, target));
+        let pos = items.iter().position(|h| self.key_equals_mut(*h, target, pc));
         let Some(pos) = pos else {
             return Ok(Outcome::ReturnInt(0));
         };
@@ -13057,7 +15065,7 @@ impl Vm {
         if source == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let items = self.collection_elems_snapshot(source).unwrap_or_default();
+        let items = self.collection_elems_snapshot_mut(source).unwrap_or_default();
         let mut modified = false;
         for e in items {
             let out = self.call_instance(receiver, "add", "(Ljava/lang/Object;)Z", &[receiver, e])?;
@@ -13098,7 +15106,7 @@ impl Vm {
             if source == 0 {
                 return Err(VmError::NullPointer { pc });
             }
-            let items = self.collection_elems_snapshot(source).unwrap_or_default();
+            let items = self.collection_elems_snapshot_mut(source).unwrap_or_default();
             for (i, e) in items.iter().enumerate() {
                 let loc = (start as u32).wrapping_add(i as u32);
                 self.call_instance(receiver, "add", "(ILjava/lang/Object;)V", &[receiver, loc, *e])?;
@@ -13124,11 +15132,11 @@ impl Vm {
                 self.al_elems_mut(receiver, pc)?.push(value);
                 Ok(Outcome::ReturnVoid)
             }
-            "offerLast" => {
+            "offerLast" | "offer" => {
                 self.al_elems_mut(receiver, pc)?.push(value);
                 Ok(Outcome::ReturnInt(1))
             }
-            "getFirst" => {
+            "getFirst" | "element" => {
                 let elems = self.al_elems_mut(receiver, pc)?;
                 match elems.first() {
                     Some(v) => Ok(Outcome::ReturnObject(*v)),
@@ -13157,7 +15165,7 @@ impl Vm {
                     None => Err(VmError::NoSuchElement),
                 }
             }
-            "peekFirst" => {
+            "peekFirst" | "peek" => {
                 let elems = self.al_elems_mut(receiver, pc)?;
                 Ok(Outcome::ReturnObject(elems.first().copied().unwrap_or(0)))
             }
@@ -13165,7 +15173,7 @@ impl Vm {
                 let elems = self.al_elems_mut(receiver, pc)?;
                 Ok(Outcome::ReturnObject(elems.last().copied().unwrap_or(0)))
             }
-            "pollFirst" => {
+            "pollFirst" | "poll" => {
                 let elems = self.al_elems_mut(receiver, pc)?;
                 Ok(Outcome::ReturnObject(
                     if elems.is_empty() { 0 } else { elems.remove(0) },
@@ -13228,7 +15236,7 @@ impl Vm {
             "removeElement" => {
                 let target = args.get(1).copied().unwrap_or(0);
                 let snapshot: Vec<u32> = self.al_elems_mut(receiver, pc)?.clone();
-                match snapshot.iter().position(|h| self.key_equals(*h, target)) {
+                match snapshot.iter().position(|h| self.key_equals_mut(*h, target, pc)) {
                     Some(i) => {
                         self.al_elems_mut(receiver, pc)?.remove(i);
                         Ok(Outcome::ReturnInt(1))
@@ -13247,6 +15255,22 @@ impl Vm {
                     });
                 }
                 elems.remove(index as usize);
+                Ok(Outcome::ReturnVoid)
+            }
+            "setSize" => {
+                let n = args.get(1).copied().unwrap_or(0) as i32;
+                if n < 0 { return Err(VmError::ArrayIndexOutOfBounds { index: n, len: 0, pc }); }
+                let elems = self.al_elems_mut(receiver, pc)?;
+                elems.resize(n as usize, 0);
+                Ok(Outcome::ReturnVoid)
+            }
+            "copyInto" => {
+                let target = args.get(1).copied().unwrap_or(0);
+                if target == 0 { return Err(VmError::NullPointer { pc }); }
+                let elems: Vec<u32> = self.al_elems_mut(receiver, pc)?.clone();
+                for (i, v) in elems.iter().enumerate() {
+                    let _ = self.array_set_at(target, i, *v as u64);
+                }
                 Ok(Outcome::ReturnVoid)
             }
             "removeAllElements" => {
@@ -13284,7 +15308,7 @@ impl Vm {
                 let snapshot: Vec<u32> = self.al_elems_mut(receiver, pc)?.clone();
                 let found = snapshot
                     .iter()
-                    .position(|h| self.key_equals(*h, target))
+                    .position(|h| self.key_equals_mut(*h, target, pc))
                     .map(|i| i as i32 + 1)
                     .unwrap_or(-1);
                 Ok(Outcome::ReturnInt(found))
@@ -13313,7 +15337,7 @@ impl Vm {
                 } else {
                     snapshot[start..]
                         .iter()
-                        .position(|h| self.key_equals(*h, target))
+                        .position(|h| self.key_equals_mut(*h, target, pc))
                         .map(|i| (start + i) as i32)
                         .unwrap_or(-1)
                 };
@@ -13329,7 +15353,7 @@ impl Vm {
                     let hi = (from as usize).min(snapshot.len() - 1);
                     snapshot[..=hi]
                         .iter()
-                        .rposition(|h| self.key_equals(*h, target))
+                        .rposition(|h| self.key_equals_mut(*h, target, pc))
                         .map(|i| i as i32)
                         .unwrap_or(-1)
                 };
@@ -13370,7 +15394,7 @@ impl Vm {
                 let snapshot: Vec<u32> = self.al_elems_mut(receiver, pc)?.clone();
                 let mut found = -1i32;
                 for (i, h) in snapshot.iter().rev().enumerate() {
-                    if self.key_equals(*h, target) {
+                    if self.key_equals_mut(*h, target, pc) {
                         found = i as i32 + 1;
                         break;
                     }
@@ -13382,7 +15406,23 @@ impl Vm {
     }
 
     pub(super) fn native_string_substring(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
-        let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
+        let h = args.first().copied().unwrap_or(0);
+        if let Some(k) = self.str_index_of(h) {
+            let e = &self.str_index[k];
+            let n = e.nchars;
+            let begin = args.get(1).copied().unwrap_or(0) as i32;
+            let end = if args.len() >= 3 { args[2] as i32 } else { n as i32 };
+            if begin < 0 || end < begin || end as usize > n {
+                return Err(VmError::ArrayIndexOutOfBounds { index: begin, len: n, pc });
+            }
+            let s = self.string_value(h).unwrap_or("");
+            let b0 = e.byte_of(s, begin as usize);
+            let b1 = e.byte_of(s, end as usize);
+            let text = s[b0..b1].to_string();
+            let out = self.alloc_string(&text);
+            return Ok(Outcome::ReturnObject(out));
+        }
+        let s = self.receiver_string(h, pc)?;
         let chars: Vec<char> = s.chars().collect();
         let begin = args.get(1).copied().unwrap_or(0) as i32;
         let end = if args.len() >= 3 {
@@ -13439,7 +15479,15 @@ impl Vm {
         Ok(())
     }
 
-    fn charseq_string(&self, handle: u32, pc: usize) -> Result<String, VmError> {
+    pub(crate) fn charseq_string(&mut self, handle: u32, pc: usize) -> Result<String, VmError> {
+        // Un CharSequence propio de la app: su texto lo da su toString().
+        if matches!(self.object(handle).map(|o| &o.kind), Some(ObjectKind::Ordinary))
+            && self.string_value(handle).is_none() && self.api_profile == crate::profile::ApiProfile::Android17
+        {
+            if let Outcome::ReturnObject(s) = self.call_instance(handle, "toString", "()Ljava/lang/String;", &[handle])? {
+                if let Some(s) = self.string_value(s) { return Ok(s.to_string()); }
+            }
+        }
         match self.object(handle).map(|o| &o.kind) {
             Some(ObjectKind::RustStringBuilder(s)) => Ok(s.clone()),
             _ => self.receiver_string(handle, pc),
@@ -13557,11 +15605,7 @@ impl Vm {
             "(ILjava/lang/Object;)Ljava/lang/StringBuilder;"
             | "(ILjava/lang/Object;)Ljava/lang/StringBuffer;" => {
                 let h = args.get(2).copied().unwrap_or(0);
-                if h == 0 {
-                    "null".to_string()
-                } else {
-                    self.object_repr(h)
-                }
+                self.to_text(h, pc)?
             }
             "(I[C)Ljava/lang/StringBuilder;" | "(I[C)Ljava/lang/StringBuffer;"
             | "(I[CII)Ljava/lang/StringBuilder;" | "(I[CII)Ljava/lang/StringBuffer;" => {
@@ -13707,6 +15751,58 @@ impl Vm {
         Ok(Outcome::ReturnInt(found))
     }
 
+    pub(super) fn native_sb_last_index_of(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        let s = self.sb_contents(receiver, pc)?;
+        let needle = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+        let sch: Vec<char> = s.chars().collect();
+        let nch: Vec<char> = needle.chars().collect();
+        let from = if args.len() >= 3 {
+            args[2] as i32
+        } else {
+            sch.len() as i32
+        };
+        if from < 0 {
+            return Ok(Outcome::ReturnInt(-1));
+        }
+        if nch.is_empty() {
+            return Ok(Outcome::ReturnInt((from as usize).min(sch.len()) as i32));
+        }
+        if sch.len() < nch.len() {
+            return Ok(Outcome::ReturnInt(-1));
+        }
+        let start = (from as usize).min(sch.len() - nch.len());
+        let mut i = start as i32;
+        while i >= 0 {
+            if sch[i as usize..i as usize + nch.len()] == nch[..] {
+                return Ok(Outcome::ReturnInt(i));
+            }
+            i -= 1;
+        }
+        Ok(Outcome::ReturnInt(-1))
+    }
+
+    pub(super) fn native_sb_replace(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        let mut chars: Vec<char> = self.sb_contents(receiver, pc)?.chars().collect();
+        let start = args.get(1).copied().unwrap_or(0) as i32;
+        let end = (args.get(2).copied().unwrap_or(0) as i32).min(chars.len() as i32);
+        let replacement = self.receiver_string(args.get(3).copied().unwrap_or(0), pc)?;
+        if start < 0 || start > chars.len() as i32 || end < start {
+            return Err(VmError::ArrayIndexOutOfBounds { index: start, len: chars.len(), pc });
+        }
+        let repl: Vec<char> = replacement.chars().collect();
+        chars.splice(start as usize..end as usize, repl);
+        self.sb_store(receiver, chars.into_iter().collect(), pc)?;
+        Ok(Outcome::ReturnObject(receiver))
+    }
+
+    pub(super) fn native_sb_capacity(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        let len = self.sb_contents(receiver, pc)?.chars().count();
+        Ok(Outcome::ReturnInt((len + 16) as i32))
+    }
+
     pub(super) fn native_radix_to_string(
         &mut self,
         args: &[u32],
@@ -13795,7 +15891,13 @@ impl Vm {
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
-        let text = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+        // Java: append((String) null) appends the text "null".
+        let arg = args.get(1).copied().unwrap_or(0);
+        let text = if arg == 0 {
+            "null".to_string()
+        } else {
+            self.receiver_string(arg, pc)?
+        };
         self.sb_push(receiver, &text, pc)?;
         Ok(Outcome::ReturnObject(receiver))
     }
@@ -13843,7 +15945,7 @@ impl Vm {
         let text = if other == 0 {
             "null".to_string()
         } else {
-            self.object_repr(other)
+            self.to_text(other, pc)?
         };
         self.sb_push(receiver, &text, pc)?;
         Ok(Outcome::ReturnObject(receiver))
@@ -13910,14 +16012,36 @@ impl Vm {
         })
     }
 
+    fn stream_path_arg(&self, handle: u32, pc: usize) -> Result<String, VmError> {
+        if let Some(ObjectKind::RustFilePath(path)) =
+            self.object(handle).map(|o| o.kind.clone())
+        {
+            return Ok(path);
+        }
+        if self.object_class(handle) == Some("Ljava/io/FileDescriptor;") {
+            let fd = self.obj_field(handle, "Ljava/io/FileDescriptor;", "descriptor", "I");
+            return Ok(format!("/proc/self/fd/{fd}"));
+        }
+        self.receiver_string(handle, pc)
+    }
+
     pub(super) fn native_file_input_stream_init(
         &mut self,
         args: &[u32],
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
-        let path = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
-        let data = std::fs::read(&path).map_err(|_| VmError::FileNotFound(path.clone()))?;
+        let path = self.stream_path_arg(args.get(1).copied().unwrap_or(0), pc)?;
+        let data = if path == "/proc/mounts" {
+            // The port's mount table: real roots behind Android
+            // mount points, like vold would report them.
+            let _ = self.storage_root();
+            "rootfs / rootfs ro,relatime 0 0\n/dev/block/mtdblock3 /system yaffs2 ro,relatime 0 0\n/dev/block/mtdblock5 /data yaffs2 rw,nosuid,nodev,relatime 0 0\n/dev/block/mtdblock4 /cache yaffs2 rw,nosuid,nodev,relatime 0 0\n/dev/block/vold/179:1 /mnt/sdcard vfat rw,dirsync,nosuid,nodev,noexec,relatime 0 0\n".to_string()
+            .into_bytes()
+        } else {
+            let host = self.host_path_for(&path);
+            std::fs::read(&host).map_err(|_| VmError::FileNotFound(path.clone()))?
+        };
         let obj = self
             .heap
             .get_mut(receiver.wrapping_sub(1) as usize)
@@ -13932,20 +16056,37 @@ impl Vm {
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
-        let path = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
-        // Java truncates/creates the file on open.
-        std::fs::File::create(&path).map_err(|_| VmError::FileNotFound(path.clone()))?;
+        let path = self.stream_path_arg(args.get(1).copied().unwrap_or(0), pc)?;
+        // Java truncates/creates the file on open (append variant
+        // keeps content; write appends through HostFileOutput).
+        let host = self.host_path_for(&path);
+        if let Some(parent) = host.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // (String|File, boolean append): only the two-argument form
+        // carries the flag. Truncating on append lost Context data
+        // written with MODE_APPEND.
+        let append = args.len() >= 3 && args[2] != 0;
+        // Un descriptor ya abierto no se vacía al envolverlo.
+        let append = append || path.starts_with("/proc/self/fd/");
+        let opened = if append {
+            std::fs::OpenOptions::new().create(true).append(true).open(&host)
+        } else {
+            std::fs::File::create(&host)
+        };
+        opened.map_err(|_| VmError::FileNotFound(path.clone()))?;
         let obj = self
             .heap
             .get_mut(receiver.wrapping_sub(1) as usize)
             .ok_or(VmError::BadHandle { handle: receiver, pc })?;
-        obj.kind = ObjectKind::HostFileOutput(std::path::PathBuf::from(path));
+        obj.kind = ObjectKind::HostFileOutput(host);
         Ok(Outcome::ReturnVoid)
     }
 
     pub(super) fn native_file_output_stream_write(
         &mut self,
         args: &[u32],
+        sig: &str,
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
@@ -13961,7 +16102,10 @@ impl Vm {
             }
         };
         let second = args.get(1).copied().unwrap_or(0);
-        let bytes: Vec<u8> = if args.len() >= 4 {
+        // By signature: write(I) must never be read as write([B) just
+        // because the byte value happens to be a live array handle
+        // ('4' = 52 was, and MODE_APPEND data was lost).
+        let bytes: Vec<u8> = if sig == "([BII)V" {
             let buf = args[1];
             let offset = args[2] as i32;
             let len = args[3] as i32;
@@ -13972,8 +16116,9 @@ impl Vm {
             (0..len)
                 .map(|i| self.array_get(buf, offset + i, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
-        } else if let Some(len) = self.array_len(second) {
+        } else if sig == "([B)V" {
             // write([B) overload: whole array
+            let len = self.array_len_checked(second, pc)?;
             (0..len)
                 .map(|i| self.array_get(second, i as i32, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
@@ -14006,15 +16151,15 @@ impl Vm {
         }
         let src_len = self.array_len_checked(src, pc)? as i32;
         let dst_len = self.array_len_checked(dst, pc)? as i32;
-        if src_pos < 0 || dst_pos < 0 || len < 0 || src_pos + len > src_len || dst_pos + len > dst_len {
+        if src_pos < 0 || dst_pos < 0 || len < 0 || src_pos > src_len - len || dst_pos > dst_len - len {
             return Err(VmError::ArrayIndexOutOfBounds { index: src_pos, len: src_len as usize, pc });
         }
-        let mut segment = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            segment.push(self.array_get(src, src_pos + i, pc)?);
-        }
-        for (i, v) in segment.iter().enumerate() {
-            self.array_set(dst, dst_pos + i as i32, *v, pc)?;
+        let (from, to, n) = (src_pos as usize, dst_pos as usize, len as usize);
+        let (s, d) = ((src - 1) as usize, (dst - 1) as usize);
+        if s == d {
+            if let Some(Object { kind: ObjectKind::Array { elems, .. }, .. }) = self.heap.get_mut(d) { elems.copy_within(from, to, n); }
+        } else if let Ok([Object { kind: ObjectKind::Array { elems: s, .. }, .. }, Object { kind: ObjectKind::Array { elems: d, .. }, .. }]) = self.heap.get_disjoint_mut([s, d]) {
+            d.copy_from(s, from, to, n);
         }
         Ok(Outcome::ReturnVoid)
     }
@@ -14033,6 +16178,10 @@ impl Vm {
                 .heap
                 .get_mut(idx)
                 .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+            if let ObjectKind::RustHashSet(v) = &obj.kind {
+                let v = v.clone();
+                obj.kind = ObjectKind::RustArrayList(v);
+            }
             if matches!(obj.kind, ObjectKind::Ordinary) {
                 obj.kind = if obj.class == "Ljava/util/Vector;" || obj.class == "Ljava/util/Stack;" {
                     ObjectKind::RustVector { elems: Vec::new(), capacity: 10, increment: 0 }
@@ -14144,7 +16293,7 @@ impl Vm {
         let target = args.get(1).copied().unwrap_or(0);
         // Collect indices first (key equality needs &self).
         let snapshot: Vec<u32> = self.al_elems_mut(receiver, pc)?.clone();
-        let pos = snapshot.iter().position(|h| self.key_equals(*h, target));
+        let pos = snapshot.iter().position(|h| self.key_equals_mut(*h, target, pc));
         match pos {
             Some(i) => {
                 self.al_elems_mut(receiver, pc)?.remove(i);
@@ -14162,7 +16311,7 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         let target = args.get(1).copied().unwrap_or(0);
         let snapshot: Vec<u32> = self.al_elems_mut(receiver, pc)?.clone();
-        let found = snapshot.iter().any(|h| self.key_equals(*h, target));
+        let found = snapshot.iter().any(|h| self.key_equals_mut(*h, target, pc));
         Ok(Outcome::ReturnInt(found as i32))
     }
 
@@ -14170,6 +16319,7 @@ impl Vm {
     /// (lists, sets, maps as key sets, entry sets as key sets, and
     /// array-backed lists); `None` for other objects.
     fn collection_elems_snapshot(&self, handle: u32) -> Option<Vec<u32>> {
+        if let Some(v) = self.live_view(handle) { return Some(v); }
         match self.object(handle).map(|o| &o.kind) {
             Some(ObjectKind::RustArrayList(v)) => Some(v.clone()),
             Some(ObjectKind::RustVector { elems, .. }) => Some(elems.clone()),
@@ -14195,6 +16345,87 @@ impl Vm {
         }
     }
 
+    /// Elements of an AbstractList implemented by the app, read the way
+    /// AbstractList's own iterators do: size() and get(i).
+    fn app_list_elems(&mut self, handle: u32) -> Result<Vec<u32>, VmError> {
+        let class = self.object_class(handle).unwrap_or("").to_string();
+        if self.find_method_declaring(&class, "get", "(I)Ljava/lang/Object;").is_none() {
+            return Ok(Vec::new());
+        }
+        let n = match self.call_instance(handle, "size", "()I", &[handle])? {
+            Outcome::ReturnInt(n) => n.max(0),
+            _ => 0,
+        };
+        let saved = self.extra_gc_roots.len();
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            match self.call_instance(handle, "get", "(I)Ljava/lang/Object;", &[handle, i as u32]) {
+                Ok(Outcome::ReturnObject(v)) => {
+                    self.extra_gc_roots.push(v);
+                    out.push(v);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.extra_gc_roots.truncate(saved);
+                    return Err(e);
+                }
+            }
+        }
+        self.extra_gc_roots.truncate(saved);
+        Ok(out)
+    }
+
+    /// Snapshot of any Collection, including app/Kotlin collections
+    /// (EmptyList, persistent lists) via size()/get() or iterator().
+    pub(crate) fn collection_elems_snapshot_mut(&mut self, handle: u32) -> Option<Vec<u32>> {
+        // entrySet(): sus elementos son las entradas, no las claves.
+        if matches!(self.object(handle).map(|o| &o.kind), Some(ObjectKind::RustEntrySet(_))) {
+            return self.iterable_elements(handle).ok();
+        }
+        if let Some(v) = self.collection_elems_snapshot(handle) {
+            return Some(v);
+        }
+        if handle == 0 { return None; }
+        let class = self.object_class(handle)?.to_string();
+        if self.find_method_declaring(&class, "size", "()I").is_some()
+            && self.find_method_declaring(&class, "get", "(I)Ljava/lang/Object;").is_some() {
+            if let Ok(Outcome::ReturnInt(n)) = self.call_instance(handle, "size", "()I", &[handle]) {
+                if (0..=100_000).contains(&n) {
+                    let mut out = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        match self.call_instance(handle, "get", "(I)Ljava/lang/Object;", &[handle, i as u32]) {
+                            Ok(Outcome::ReturnObject(v)) => out.push(v),
+                            _ => return None,
+                        }
+                    }
+                    return Some(out);
+                }
+            }
+        }
+        if self.find_method_declaring(&class, "iterator", "()Ljava/util/Iterator;").is_some() {
+            if let Ok(Outcome::ReturnObject(it)) = self.call_instance(
+                handle, "iterator", "()Ljava/util/Iterator;", &[handle]) {
+                if it != 0 {
+                    let mut out = Vec::new();
+                    loop {
+                        match self.call_instance(it, "hasNext", "()Z", &[it]) {
+                            Ok(Outcome::ReturnInt(0)) => break,
+                            Ok(Outcome::ReturnInt(_)) => {}
+                            _ => return None,
+                        }
+                        match self.call_instance(it, "next", "()Ljava/lang/Object;", &[it]) {
+                            Ok(Outcome::ReturnObject(v)) => out.push(v),
+                            _ => return None,
+                        }
+                        if out.len() > 100_000 { return None; }
+                    }
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn native_string_hash_code(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
         let mut h: i32 = 0;
@@ -14211,7 +16442,7 @@ impl Vm {
         }
         let h = self.push_object(Object {
             class: "Ljava/util/Arrays$ArrayList;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustAsListArray(arr),
                     marked: false,
         });
@@ -14246,12 +16477,12 @@ impl Vm {
     pub(super) fn native_arrays_list_contains(
         &mut self,
         args: &[u32],
-        _pc: usize,
+        pc: usize,
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let items = self.collection_elems_snapshot(receiver).unwrap_or_default();
         let target = args.get(1).copied().unwrap_or(0);
-        let found = items.iter().any(|h| self.key_equals(*h, target));
+        let found = items.iter().any(|h| self.key_equals_mut(*h, target, pc));
         Ok(Outcome::ReturnInt(found as i32))
     }
 
@@ -14282,9 +16513,13 @@ impl Vm {
         let range = matches!(
             sig,
             "([IIII)V"
-                | "([JJII)V"
-                | "([FFII)V"
-                | "([DDII)V"
+                | "([JIIJ)V"
+                | "([FIIF)V"
+                | "([DIID)V"
+                | "([ZIIZ)V"
+                | "([BIIB)V"
+                | "([CIIC)V"
+                | "([SIIS)V"
                 | "([Ljava/lang/Object;IILjava/lang/Object;)V"
         );
         if range {
@@ -14298,7 +16533,7 @@ impl Vm {
                     pc,
                 });
             }
-            let value: u64 = if sig.starts_with("([JJ") || sig.starts_with("([DD") {
+            let value: u64 = if sig.contains("IIJ") || sig.contains("IID") {
                 wide_arg(args, 3) as u64
             } else {
                 args.get(3).copied().unwrap_or(0) as u64
@@ -14309,7 +16544,7 @@ impl Vm {
             return Ok(Outcome::ReturnVoid);
         }
         let len = self.array_len_checked(arr, pc)?;
-        let value: u64 = if sig.starts_with("([JJ") || sig.starts_with("([DD") {
+        let value: u64 = if sig.contains("IIJ") || sig.contains("IID") {
             wide_arg(args, 1) as u64
         } else {
             args.get(1).copied().unwrap_or(0) as u64
@@ -14332,7 +16567,9 @@ impl Vm {
             let dst = args.get(1).copied().unwrap_or(0);
             let dst_len = self.array_len_checked(dst, pc)?;
             if dst_len < elems.len() {
-                let h = self.alloc_array("[Ljava/lang/Object;", elems.len())?;
+                // Java: a new array of the *runtime type* of dst (T[]).
+                let ty = self.object_class(dst).unwrap_or("[Ljava/lang/Object;").to_string();
+                let h = self.alloc_array(&ty, elems.len())?;
                 for (i, e) in elems.iter().enumerate() {
                     self.array_set(h, i as i32, *e as u64, pc)?;
                 }
@@ -14373,7 +16610,7 @@ impl Vm {
             return Err(VmError::NullPointer { pc });
         }
         let snapshot = self
-            .collection_elems_snapshot(source)
+            .collection_elems_snapshot_mut(source)
             .ok_or_else(|| VmError::NoSuchMethod("addAll on non-collection".into()))?;
         let changed = !snapshot.is_empty();
         if let Some(index) = at {
@@ -14414,11 +16651,11 @@ impl Vm {
         let found = if last {
             snapshot
                 .iter()
-                .rposition(|h| self.key_equals(*h, target))
+                .rposition(|h| self.key_equals_mut(*h, target, pc))
         } else {
             snapshot
                 .iter()
-                .position(|h| self.key_equals(*h, target))
+                .position(|h| self.key_equals_mut(*h, target, pc))
         };
         Ok(Outcome::ReturnInt(
             found.map(|i| i as i32).unwrap_or(-1),
@@ -14439,6 +16676,10 @@ impl Vm {
                 .heap
                 .get_mut(idx)
                 .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+            if let ObjectKind::RustArrayList(v) = &obj.kind {
+                let v = v.clone();
+                obj.kind = ObjectKind::RustHashSet(v);
+            }
             if matches!(obj.kind, ObjectKind::Ordinary) {
                 obj.kind = ObjectKind::RustHashSet(Vec::new());
             }
@@ -14469,7 +16710,7 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         let value = args.get(1).copied().unwrap_or(0);
         let snapshot: Vec<u32> = self.hashset_elems_mut(receiver, pc)?.clone();
-        if snapshot.iter().any(|h| self.key_equals(*h, value)) {
+        if snapshot.iter().any(|h| self.key_equals_mut(*h, value, pc)) {
             return Ok(Outcome::ReturnInt(0));
         }
         self.hashset_elems_mut(receiver, pc)?.push(value);
@@ -14484,7 +16725,7 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         let target = args.get(1).copied().unwrap_or(0);
         let snapshot: Vec<u32> = self.hashset_elems_mut(receiver, pc)?.clone();
-        let found = snapshot.iter().any(|h| self.key_equals(*h, target));
+        let found = snapshot.iter().any(|h| self.key_equals_mut(*h, target, pc));
         Ok(Outcome::ReturnInt(found as i32))
     }
 
@@ -14492,7 +16733,7 @@ impl Vm {
         let receiver = args.first().copied().unwrap_or(0);
         let target = args.get(1).copied().unwrap_or(0);
         let snapshot: Vec<u32> = self.hashset_elems_mut(receiver, pc)?.clone();
-        match snapshot.iter().position(|h| self.key_equals(*h, target)) {
+        match snapshot.iter().position(|h| self.key_equals_mut(*h, target, pc)) {
             Some(pos) => {
                 self.hashset_elems_mut(receiver, pc)?.remove(pos);
                 Ok(Outcome::ReturnInt(1))
@@ -14523,14 +16764,44 @@ impl Vm {
             return Err(VmError::NullPointer { pc });
         }
         let remove = self
-            .collection_elems_snapshot(source)
+            .collection_elems_snapshot_mut(source)
             .ok_or_else(|| VmError::NoSuchMethod("removeAll on non-collection".into()))?;
         let current: Vec<u32> = self.hashset_elems_mut(receiver, pc)?.clone();
         let kept: Vec<u32> = current
             .into_iter()
-            .filter(|h| !remove.iter().any(|r| self.key_equals(*h, *r)))
+            .filter(|h| !remove.iter().any(|r| self.key_equals_mut(*h, *r, pc)))
             .collect();
         let changed = kept.len() != self.hashset_elems_mut(receiver, pc)?.len();
+        *self.hashset_elems_mut(receiver, pc)? = kept;
+        Ok(Outcome::ReturnInt(changed as i32))
+    }
+
+    /// HashSet.containsAll (retain=false) / retainAll (retain=true).
+    pub(super) fn native_hashset_contains_retain_all(
+        &mut self,
+        args: &[u32],
+        pc: usize,
+        retain: bool,
+    ) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        let source = args.get(1).copied().unwrap_or(0);
+        if source == 0 {
+            return Err(VmError::NullPointer { pc });
+        }
+        let other = self
+            .collection_elems_snapshot_mut(source)
+            .ok_or_else(|| VmError::NoSuchMethod("containsAll on non-collection".into()))?;
+        let current: Vec<u32> = self.hashset_elems_mut(receiver, pc)?.clone();
+        if !retain {
+            let all = other.iter().all(|o| current.iter().any(|h| self.key_equals_mut(*h, *o, pc)));
+            return Ok(Outcome::ReturnInt(all as i32));
+        }
+        let kept: Vec<u32> = current
+            .iter()
+            .copied()
+            .filter(|h| other.iter().any(|o| self.key_equals_mut(*h, *o, pc)))
+            .collect();
+        let changed = kept.len() != current.len();
         *self.hashset_elems_mut(receiver, pc)? = kept;
         Ok(Outcome::ReturnInt(changed as i32))
     }
@@ -14541,19 +16812,16 @@ impl Vm {
         if receiver == other {
             return Ok(Outcome::ReturnInt(1));
         }
-        let is_set = matches!(
-            self.object(other).map(|o| &o.kind),
-            Some(ObjectKind::RustHashSet(_))
-        );
+        let is_set = self.is_instance(other, "Ljava/util/Set;");
         if !is_set {
             return Ok(Outcome::ReturnInt(0));
         }
         let mine: Vec<u32> = self.hashset_elems_mut(receiver, pc)?.clone();
-        let theirs = self.collection_elems_snapshot(other).unwrap_or_default();
+        let theirs = self.collection_elems_snapshot_mut(other).unwrap_or_default();
         let v = mine.len() == theirs.len()
             && mine
                 .iter()
-                .all(|h| theirs.iter().any(|o| self.key_equals(*h, *o)));
+                .all(|h| theirs.iter().any(|o| self.key_equals_mut(*h, *o, pc)));
         Ok(Outcome::ReturnInt(v as i32))
     }
 
@@ -14566,7 +16834,7 @@ impl Vm {
             None => return handle as i32,
         };
         match self.find_method(&cls, "hashCode", "()I") {
-            Some(m) => match self.exec_method(&m, "()I", &[handle], pc) {
+            Some(m) => match self.exec_method("", &m, "()I", &[handle], pc) {
                 Ok(Outcome::ReturnInt(v)) => v,
                 _ => handle as i32,
             },
@@ -14584,7 +16852,7 @@ impl Vm {
         };
         match self.find_method(&cls, "equals", "(Ljava/lang/Object;)Z") {
             Some(m) => matches!(
-                self.exec_method(&m, "(Ljava/lang/Object;)Z", &[a, b], pc),
+                self.exec_method("", &m, "(Ljava/lang/Object;)Z", &[a, b], pc),
                 Ok(Outcome::ReturnInt(1))
             ),
             None => a == b,
@@ -14625,7 +16893,7 @@ impl Vm {
     pub(super) fn native_char_init(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let v = args.get(1).copied().unwrap_or(0) as u16;
-        let field = android2_dex::FieldRef {
+        let field = asteroid_dex::FieldRef {
             class_type: "Ljava/lang/Character;".into(),
             field_type: "C".into(),
             name: "value".into(),
@@ -14642,7 +16910,7 @@ impl Vm {
     pub(super) fn native_character_value_of(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let v = args.first().copied().unwrap_or(0) as u16;
         let obj = self.alloc_object("Ljava/lang/Character;")?;
-        let field = android2_dex::FieldRef {
+        let field = asteroid_dex::FieldRef {
             class_type: "Ljava/lang/Character;".into(),
             field_type: "C".into(),
             name: "value".into(),
@@ -14730,43 +16998,43 @@ impl Vm {
                 })?;
                 Ok(Outcome::ReturnInt(mine.cmp(&other) as i32))
             }
-            ("isLetter", "(C)Z") => {
+            ("isLetter", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 Ok(Outcome::ReturnInt(c.is_alphabetic() as i32))
             }
-            ("isLetterOrDigit", "(C)Z") => {
+            ("isLetterOrDigit", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 Ok(Outcome::ReturnInt(c.is_alphanumeric() as i32))
             }
-            ("isDigit", "(C)Z") => {
+            ("isDigit", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 let decimal_radix = 10u32;
                 Ok(Outcome::ReturnInt(c.is_digit(decimal_radix) as i32))
             }
-            ("isWhitespace", "(C)Z") => {
+            ("isWhitespace", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 let v = c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}');
                 Ok(Outcome::ReturnInt(v as i32))
             }
-            ("isLowerCase", "(C)Z") => {
+            ("isLowerCase", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 Ok(Outcome::ReturnInt(c.is_lowercase() as i32))
             }
-            ("isUpperCase", "(C)Z") => {
+            ("isUpperCase", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 Ok(Outcome::ReturnInt(c.is_uppercase() as i32))
             }
-            ("toLowerCase", "(C)C") => {
+            ("toLowerCase", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 let v = c.to_lowercase().next().unwrap_or(c);
                 Ok(Outcome::ReturnInt(v as u32 as i32))
             }
-            ("toUpperCase", "(C)C") | ("toTitleCase", "(C)C") => {
+            ("toUpperCase", _) | ("toTitleCase", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 let v = c.to_uppercase().next().unwrap_or(c);
                 Ok(Outcome::ReturnInt(v as u32 as i32))
             }
-            ("digit", "(CI)I") => {
+            ("digit", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 let radix = args.get(1).copied().unwrap_or(0) as i32;
                 let v = if (2..=36).contains(&radix) {
@@ -14788,7 +17056,7 @@ impl Vm {
                 };
                 Ok(Outcome::ReturnInt(v))
             }
-            ("getNumericValue", "(C)I") => {
+            ("getNumericValue", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 let v = if c.is_ascii_alphanumeric() {
                     c.to_digit(36).unwrap() as i32
@@ -14964,7 +17232,7 @@ impl Vm {
                 }
                 Ok(Outcome::ReturnInt(i as i32))
             }
-            ("getType", "(C)I") => {
+            ("getType", _) => {
                 let c = as_char(args.first().copied().unwrap_or(0));
                 let decimal_radix = 10u32;
                 let v = if (c as u32) < 32 || (c as u32) == 0x7f {
@@ -14984,6 +17252,41 @@ impl Vm {
                 };
                 Ok(Outcome::ReturnInt(v))
             }
+            ("isSpaceChar", _) => {
+                let c = as_char(args.first().copied().unwrap_or(0));
+                Ok(Outcome::ReturnInt((c.is_whitespace() || c == '\u{a0}') as i32))
+            }
+            ("isTitleCase", _) => {
+                let c = as_char(args.first().copied().unwrap_or(0));
+                Ok(Outcome::ReturnInt(c.is_uppercase() as i32))
+            }
+            ("isDefined", _) => {
+                let v = args.first().copied().unwrap_or(0);
+                Ok(Outcome::ReturnInt(char::from_u32(v).is_some() as i32))
+            }
+            ("charCount", _) => {
+                let cp = args.first().copied().unwrap_or(0);
+                Ok(Outcome::ReturnInt(if cp >= 0x10000 { 2 } else { 1 }))
+            }
+            ("isValidCodePoint", _) => {
+                let cp = args.first().copied().unwrap_or(0);
+                Ok(Outcome::ReturnInt((cp <= 0x10FFFF) as i32))
+            }
+            ("isBmpCodePoint", _) => {
+                let cp = args.first().copied().unwrap_or(0);
+                Ok(Outcome::ReturnInt((cp <= 0xFFFF) as i32))
+            }
+            ("toChars", _) => {
+                let cp = args.first().copied().unwrap_or(0);
+                let c = as_char(cp);
+                let mut buf = [0u16; 2];
+                let units = c.encode_utf16(&mut buf);
+                let arr = self.alloc_array("[C", units.len())?;
+                for (i, u) in units.iter().enumerate() {
+                    self.array_set_at(arr, i, *u as u64)?;
+                }
+                Ok(Outcome::ReturnObject(arr))
+            }
             _ => Err(VmError::NoSuchMethod(format!("Character.{name}{sig}"))),
         }
     }
@@ -15002,7 +17305,7 @@ impl Vm {
 
     fn optional_make(&mut self, value: u32, pc: usize) -> Result<u32, VmError> {
         let obj = self.alloc_object("Ljava/util/Optional;")?;
-        let field = android2_dex::FieldRef {
+        let field = asteroid_dex::FieldRef {
             class_type: "Ljava/util/Optional;".into(),
             field_type: "Ljava/lang/Object;".into(),
             name: "value".into(),
@@ -15036,7 +17339,7 @@ impl Vm {
             "<init>" => {
                 let receiver = args.first().copied().unwrap_or(0);
                 let v = args.get(1).copied().unwrap_or(0);
-                let field = android2_dex::FieldRef {
+                let field = asteroid_dex::FieldRef {
                     class_type: "Ljava/util/Optional;".into(),
                     field_type: "Ljava/lang/Object;".into(),
                     name: "value".into(),
@@ -15113,7 +17416,7 @@ impl Vm {
         }
     }
 
-    fn file_path_of(&self, handle: u32, pc: usize) -> Result<String, VmError> {
+    pub(crate) fn file_path_of(&self, handle: u32, pc: usize) -> Result<String, VmError> {
         match self.object(handle).map(|o| &o.kind) {
             Some(ObjectKind::RustFilePath(p)) => Ok(p.clone()),
             Some(ObjectKind::Ordinary) => Ok(String::new()),
@@ -15124,7 +17427,7 @@ impl Vm {
     fn make_file(&mut self, path: &str) -> u32 {
         self.push_object(Object {
             class: "Ljava/io/File;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustFilePath(path.to_string()),
                     marked: false,
         })
@@ -15158,6 +17461,61 @@ impl Vm {
             Some(idx) => trimmed[idx + 1..].to_string(),
             None => trimmed.to_string(),
         }
+    }
+
+    /// Translate an Android-namespace path to the host path that
+    /// backs it. Unknown absolute paths pass through unchanged.
+    pub(crate) fn host_path_for(&self, path: &str) -> std::path::PathBuf {
+        for prefix in [
+            "/storage/emulated/0",
+            "/storage/sdcard0",
+            "/mnt/sdcard",
+            "/sdcard",
+        ] {
+            if path == prefix {
+                return self.storage_root();
+            }
+            if let Some(rest) = path.strip_prefix(&format!("{prefix}/")) {
+                return self.storage_root().join(rest);
+            }
+        }
+        // /data/app/<pkg>/{base.apk,split_*.apk}: the host APK files;
+        // /data/app/<pkg>/lib/...: extracted natives in the data root.
+        if let Some(rest) = path.strip_prefix("/data/app/") {
+            if let Some((pkg, file)) = rest.split_once('/') {
+                if let Some(base) = self.package_apks.get(pkg) {
+                    if file == "base.apk" {
+                        return base.clone();
+                    }
+                    if !file.contains('/') && file.ends_with(".apk") {
+                        if let Some(dir) = base.parent() {
+                            return dir.join(file);
+                        }
+                    }
+                }
+            }
+        }
+        if path == "/proc/cpuinfo" {
+            if let Some(f) = self.arm_cpuinfo_file() {
+                return f;
+            }
+        }
+        if path == "/data" {
+            return self.app_data_root();
+        }
+        if let Some(rest) = path.strip_prefix("/data/") {
+            return self.data_path(rest);
+        }
+        if let Some(lib) = crate::jni::system_library_file(&self.data_root(), path) {
+            return lib;
+        }
+        if path == "/system" {
+            return self.data_root().join("system");
+        }
+        if let Some(rest) = path.strip_prefix("/system/") {
+            return self.data_root().join("system").join(rest);
+        }
+        std::path::PathBuf::from(path)
     }
 
     pub(super) fn native_file_init(
@@ -15198,13 +17556,50 @@ impl Vm {
         Ok(Outcome::ReturnVoid)
     }
 
+    #[cfg(unix)]
+    fn file_perm(metadata: &std::fs::Metadata, bit: u32) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & bit != 0
+    }
+
+    #[cfg(not(unix))]
+    fn file_perm(metadata: &std::fs::Metadata, _bit: u32) -> bool {
+        !metadata.permissions().readonly()
+    }
+
+    #[cfg(unix)]
+    fn set_file_perm(path: &std::path::Path, bit: u32, enable: bool) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(m) => {
+                let mut perms = m.permissions();
+                let mode = perms.mode();
+                let new_mode = if enable { mode | bit } else { mode & !bit };
+                perms.set_mode(new_mode);
+                std::fs::set_permissions(path, perms).is_ok()
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn set_file_perm(path: &std::path::Path, _bit: u32, enable: bool) -> bool {
+        match std::fs::metadata(path) {
+            Ok(m) => {
+                let mut perms = m.permissions();
+                perms.set_readonly(!enable);
+                std::fs::set_permissions(path, perms).is_ok()
+            }
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn native_file_fn(
         &mut self,
         args: &[u32],
         name: &str,
         pc: usize,
     ) -> Result<Outcome, VmError> {
-        use std::os::unix::fs::PermissionsExt;
         let receiver = args.first().copied().unwrap_or(0);
         // listRoots() is static - no receiver, return ["/"] directly.
         if name == "listRoots" {
@@ -15214,7 +17609,11 @@ impl Vm {
             return Ok(Outcome::ReturnObject(h));
         }
         let path = self.file_path_of(receiver, pc)?;
-        let p = std::path::Path::new(&path);
+        // Android namespace -> host: /sdcard & friends are the
+        // declared storage root, /data the data root, /system a
+        // dir under it. Apps keep seeing Android paths.
+        let host = self.host_path_for(&path);
+        let p = host.as_path();
         let metadata = std::fs::metadata(p).ok();
         let bool_out = |v: bool| Ok(Outcome::ReturnInt(v as i32));
         match name {
@@ -15255,9 +17654,9 @@ impl Vm {
             "exists" => bool_out(metadata.is_some()),
             "isFile" => bool_out(matches!(&metadata, Some(m) if m.is_file())),
             "isDirectory" => bool_out(matches!(&metadata, Some(m) if m.is_dir())),
-            "canRead" => bool_out(matches!(&metadata, Some(m) if m.permissions().mode() & 0o444 != 0)),
-            "canWrite" => bool_out(matches!(&metadata, Some(m) if m.permissions().mode() & 0o222 != 0)),
-            "canExecute" => bool_out(matches!(&metadata, Some(m) if m.permissions().mode() & 0o111 != 0)),
+            "canRead" => bool_out(matches!(&metadata, Some(m) if Self::file_perm(m, 0o444))),
+            "canWrite" => bool_out(matches!(&metadata, Some(m) if Self::file_perm(m, 0o222))),
+            "canExecute" => bool_out(matches!(&metadata, Some(m) if Self::file_perm(m, 0o111))),
             "length" => Ok(Outcome::ReturnWide(
                 metadata.map(|m| m.len() as i64).unwrap_or(0),
             )),
@@ -15370,7 +17769,12 @@ impl Vm {
                 Ok(rd) => {
                     let mut files: Vec<String> = rd
                         .filter_map(|e| e.ok())
-                        .map(|e| e.path().to_string_lossy().into_owned())
+                        .map(|e| {
+                            Self::file_join(
+                                &path,
+                                &e.file_name().to_string_lossy(),
+                            )
+                        })
                         .collect();
                     files.sort();
                     let h = self.alloc_array("[Ljava/io/File;", files.len())?;
@@ -15389,14 +17793,27 @@ impl Vm {
                     _ => String::new(),
                 };
                 let ok = if other_path.is_empty() { false } else {
-                    std::fs::rename(p, std::path::Path::new(&other_path)).is_ok()
+                    std::fs::rename(p, self.host_path_for(&other_path)).is_ok()
                 };
                 bool_out(ok)
             }
             "getCanonicalPath" => {
-                let canon = std::fs::canonicalize(p)
-                    .map(|c| c.to_string_lossy().into_owned())
-                    .unwrap_or(path.clone());
+                // Canonicalize in the Android namespace, never leak
+                // the host backing path (ES compares against volumes).
+                let mut canon = path.clone();
+                let sd = self.storage_root().to_string_lossy().into_owned();
+                if canon == sd { canon = "/mnt/sdcard".into(); }
+                else if let Some(rest) = canon.strip_prefix(&format!("{sd}/")) { canon = format!("/mnt/sdcard/{rest}"); }
+                if let Some(p) = self.data_android_path(&canon) { canon = p; }
+                let mut parts: Vec<&str> = Vec::new();
+                for part in canon.split('/') {
+                    match part {
+                        "" | "." => {}
+                        ".." => { parts.pop(); }
+                        other => parts.push(other),
+                    }
+                }
+                let canon = format!("/{}", parts.join("/"));
                 let h = self.alloc_string(&canon);
                 Ok(Outcome::ReturnObject(h))
             }
@@ -15404,51 +17821,56 @@ impl Vm {
                 Ok(Outcome::ReturnVoid)
             }
             "setWritable" => {
+                // El segundo argumento, ownerOnly, es true si no se da.
+                let bits = if args.len() > 2 && args[2] == 0 { 0o222 } else { 0o200 };
                 let writable = args.get(1).copied().unwrap_or(0) != 0;
-                let ok = match std::fs::metadata(p) {
-                    Ok(m) => {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mut perms = m.permissions();
-                        let mode = perms.mode();
-                        let new_mode = if writable { mode | 0o200 } else { mode & !0o200 };
-                        perms.set_mode(new_mode);
-                        std::fs::set_permissions(p, perms).is_ok()
-                    }
-                    Err(_) => false,
-                };
-                bool_out(ok)
+                bool_out(Self::set_file_perm(p, bits, writable))
             }
             "setReadable" => {
+                // El segundo argumento, ownerOnly, es true si no se da.
+                let bits = if args.len() > 2 && args[2] == 0 { 0o444 } else { 0o400 };
                 let readable = args.get(1).copied().unwrap_or(0) != 0;
-                let ok = match std::fs::metadata(p) {
-                    Ok(m) => {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mut perms = m.permissions();
-                        let mode = perms.mode();
-                        let new_mode = if readable { mode | 0o400 } else { mode & !0o400 };
-                        perms.set_mode(new_mode);
-                        std::fs::set_permissions(p, perms).is_ok()
-                    }
-                    Err(_) => false,
-                };
-                bool_out(ok)
+                bool_out(Self::set_file_perm(p, bits, readable))
             }
             "setExecutable" => {
+                // El segundo argumento, ownerOnly, es true si no se da.
+                let bits = if args.len() > 2 && args[2] == 0 { 0o111 } else { 0o100 };
                 let executable = args.get(1).copied().unwrap_or(0) != 0;
-                let ok = match std::fs::metadata(p) {
-                    Ok(m) => {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mut perms = m.permissions();
-                        let mode = perms.mode();
-                        let new_mode = if executable { mode | 0o100 } else { mode & !0o100 };
-                        perms.set_mode(new_mode);
-                        std::fs::set_permissions(p, perms).is_ok()
-                    }
-                    Err(_) => false,
-                };
-                bool_out(ok)
+                bool_out(Self::set_file_perm(p, bits, executable))
             }
             "getFreeSpace" | "getTotalSpace" | "getUsableSpace" => {
+                // Real statvfs of the host filesystem holding it.
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn statvfs(path: *const u8, buf: *mut u8) -> i32;
+                    }
+                    if let Ok(cpath) =
+                        std::ffi::CString::new(p.to_string_lossy().as_bytes())
+                    {
+                        let mut buf = [0u8; 1024];
+                        let rc = unsafe {
+                            statvfs(cpath.as_ptr().cast(), buf.as_mut_ptr())
+                        };
+                        if rc == 0 {
+                            let word = |i: usize| -> u64 {
+                                let off = i * std::mem::size_of::<usize>();
+                                let ptr = unsafe {
+                                    buf.as_ptr().add(off).cast::<usize>()
+                                };
+                                (unsafe { std::ptr::read_unaligned(ptr) }) as u64
+                            };
+                            // f_bsize, f_frsize, f_blocks, f_bfree, f_bavail
+                            let frsize = word(1);
+                            let v = match name {
+                                "getTotalSpace" => word(2) * frsize,
+                                "getUsableSpace" => word(4) * frsize,
+                                _ => word(3) * frsize,
+                            };
+                            return Ok(Outcome::ReturnWide(v as i64));
+                        }
+                    }
+                }
                 Ok(Outcome::ReturnWide(0))
             }
             _ => Err(VmError::NoSuchMethod(format!("File.{name}"))),
@@ -15488,9 +17910,24 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        Ok(Outcome::ReturnInt(
-            (self.collection_len(receiver).unwrap_or(0) == 0) as i32,
-        ))
+        let len = match self.collection_len(receiver) {
+            Some(n) => n,
+            // AbstractCollection.isEmpty() is size() == 0, and the app
+            // provides size() (protobuf's repeated fields).
+            None => {
+                let class = self.object_class(receiver).unwrap_or("").to_string();
+                match self.find_method_declaring(&class, "size", "()I") {
+                    Some((owner, _)) if owner != "Ljava/util/AbstractCollection;" => {
+                        match self.call_instance(receiver, "size", "()I", &[receiver])? {
+                            Outcome::ReturnInt(n) => n.max(0) as usize,
+                            _ => 0,
+                        }
+                    }
+                    _ => 0,
+                }
+            }
+        };
+        Ok(Outcome::ReturnInt((len == 0) as i32))
     }
 
     pub(super) fn native_collection_clear(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
@@ -15498,6 +17935,10 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        if let Some((map, _)) = self.view_map(receiver) {
+            self.call_instance(map, "clear", "()V", &[map])?;
+        }
+        self.map_index.remove(&receiver);
         let obj = self
             .heap
             .get_mut((receiver - 1) as usize)
@@ -15546,8 +17987,199 @@ impl Vm {
              Some(ObjectKind::RustLocale { lang: d, country: e, variant: f })) => {
                 a == d && b == e && c == f
             }
+            // ByteBuffer.equals: same remaining bytes.
+            (Some(ObjectKind::RustByteBuffer { .. }), Some(ObjectKind::RustByteBuffer { .. })) => {
+                match (self.bb_take(a, 0), self.bb_take(b, 0)) {
+                    (Ok((da, pa, la, _, sa)), Ok((db, pb, lb, _, sb))) => {
+                        let ra = &da[(pa * sa).min(da.len())..(la * sa).min(da.len())];
+                        let rb = &db[(pb * sb).min(db.len())..(lb * sb).min(db.len())];
+                        sa == sb && ra == rb
+                    }
+                    _ => false,
+                }
+            }
             _ => false,
         }
+    }
+
+    /// key_equals plus the app's own equals() for ordinary DEX
+    /// objects (arity Symbol keys in Calculator depend on it).
+    pub(crate) fn key_equals_mut(&mut self, a: u32, b: u32, pc: usize) -> bool {
+        if self.key_equals(a, b) {
+            return true;
+        }
+        if a == 0 || b == 0 {
+            return false;
+        }
+        let ordinary = matches!(self.object(a).map(|o| &o.kind), Some(ObjectKind::Ordinary))
+            || matches!(self.object(b).map(|o| &o.kind), Some(ObjectKind::Ordinary));
+        if !ordinary && self.collection_family(a).is_none() && self.collection_family(b).is_none() {
+            return false;
+        }
+        // HashMap semantics: lookup key's equals(stored) is not
+        // required; stored.equals(lookup) is what Harmony does.
+        self.java_equals_of(a, b, pc) || self.java_equals_of(b, a, pc)
+    }
+
+    /// Content hash of a key whose equals() is native (String, boxed
+    /// integral types, null); None for anything else.
+    fn map_key_hash(&self, k: u32) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::object::FxHasher::default();
+        if k == 0 {
+            return Some(0x9e37_79b9);
+        }
+        match self.object(k).map(|o| &o.kind) {
+            Some(ObjectKind::RustString(x)) => { 1u8.hash(&mut h); x.hash(&mut h) }
+            Some(ObjectKind::BoxedInt(x)) => { 2u8.hash(&mut h); x.hash(&mut h) }
+            Some(ObjectKind::BoxedLong(x)) => { 3u8.hash(&mut h); x.hash(&mut h) }
+            Some(ObjectKind::BoxedChar(x)) => { 4u8.hash(&mut h); x.hash(&mut h) }
+            Some(ObjectKind::BoxedShort(x)) => { 5u8.hash(&mut h); x.hash(&mut h) }
+            Some(ObjectKind::BoxedByte(x)) => { 6u8.hash(&mut h); x.hash(&mut h) }
+            Some(ObjectKind::BoxedBool(x)) => { 7u8.hash(&mut h); x.hash(&mut h) }
+            _ => return None,
+        }
+        Some(h.finish())
+    }
+
+    /// Bucket hash of any key, as java.util.HashMap does: native
+    /// content hash for Strings/boxes, the app's hashCode() for objects
+    /// that override it, identity for objects with neither hashCode nor
+    /// equals. None (linear scan) for equals() without hashCode().
+    fn map_key_hash_mut(&mut self, k: u32) -> Option<u64> {
+        if let Some(h) = self.map_key_hash(k) {
+            return Some(h);
+        }
+        if !matches!(self.object(k).map(|o| &o.kind), Some(ObjectKind::Ordinary)) {
+            return None;
+        }
+        let class = self.object_class(k)?.to_string();
+        let overrides = |vm: &Self, name: &str, sig: &str| {
+            vm.find_method_declaring(&class, name, sig).is_some_and(|(declaring, m)| {
+                declaring != "Ljava/lang/Object;" && matches!(m.kind, crate::object::MethodKind::Code { .. })
+            })
+        };
+        let hash_code = overrides(self, "hashCode", "()I");
+        let equals = overrides(self, "equals", "(Ljava/lang/Object;)Z");
+        let tagged = |tag: u64, v: u64| (tag << 56) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if hash_code {
+            match self.call_instance(k, "hashCode", "()I", &[k]) {
+                Ok(Outcome::ReturnInt(v)) => Some(tagged(9, v as u32 as u64)),
+                _ => None,
+            }
+        } else if !equals && self.collection_family(k).is_none() {
+            Some(tagged(8, k as u64))
+        } else {
+            None
+        }
+    }
+
+    fn map_vec_id(&self, receiver: u32) -> Option<(usize, usize)> {
+        match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::RustHashMap(v)) => Some((v.as_ptr() as usize, v.len())),
+            _ => None,
+        }
+    }
+
+    /// Indexed lookup: Some(result) when the index answers, None to
+    /// fall back to the linear scan.
+    fn map_pos_indexed(&mut self, receiver: u32, snapshot: &[(u32, u32)], key: u32) -> Option<Option<usize>> {
+        if snapshot.len() < MAP_INDEX_MIN {
+            return None;
+        }
+        let kh = self.map_key_hash_mut(key)?;
+        let (ptr, len) = self.map_vec_id(receiver)?;
+        if len != snapshot.len() {
+            return None;
+        }
+        let valid = self.map_index.get(&receiver).is_some_and(|ix| ix.ptr == ptr && ix.len == len);
+        if !valid {
+            // hashCode() calls below run app code: build against the
+            // entries as they are, and re-check the Vec afterwards.
+            let mut by: crate::object::FxMap<u64, Vec<u32>> = Default::default();
+            let mut ok = true;
+            for (i, (k, _)) in snapshot.iter().enumerate() {
+                match self.map_key_hash_mut(*k) {
+                    Some(h) => by.entry(h).or_default().push(i as u32),
+                    None => { ok = false; break; }
+                }
+            }
+            if self.map_vec_id(receiver) != Some((ptr, len)) {
+                return None;
+            }
+            self.map_index.insert(receiver, MapIndex { ptr, len, by_hash: ok.then_some(by) });
+        }
+        let ix = self.map_index.get(&receiver)?;
+        let by = ix.by_hash.as_ref()?;
+        let cands = by.get(&kh).cloned().unwrap_or_default();
+        for p in cands {
+            let p = p as usize;
+            if p < snapshot.len() && self.key_equals_mut(snapshot[p].0, key, 0) {
+                return Some(Some(p));
+            }
+        }
+        Some(None)
+    }
+
+    /// Record a key appended by put at position `pos` (the index was
+    /// valid for the Vec as it was before the push).
+    fn map_index_appended(&mut self, receiver: u32, before: (usize, usize), key: u32) {
+        let Some(mut ix) = self.map_index.remove(&receiver) else { return };
+        if ix.ptr != before.0 || ix.len != before.1 {
+            return;
+        }
+        let Some(now) = self.map_vec_id(receiver) else { return };
+        let Some(kh) = self.map_key_hash_mut(key) else { return };
+        if self.map_vec_id(receiver) != Some(now) {
+            return;
+        }
+        if now.1 != before.1 + 1 {
+            return;
+        }
+        if let Some(by) = ix.by_hash.as_mut() {
+            by.entry(kh).or_default().push(before.1 as u32);
+        } else {
+            return;
+        }
+        ix.ptr = now.0;
+        ix.len = now.1;
+        self.map_index.insert(receiver, ix);
+    }
+
+    /// Posición de una clave. Con el índice al día no copia el mapa.
+    fn map_find(&mut self, receiver: u32, key: u32, pc: usize) -> Result<Option<usize>, VmError> {
+        if let (Some((ptr, len)), Some(h)) = (self.map_vec_id(receiver), self.map_key_hash(key)) {
+            if let Some(by) = self.map_index.get(&receiver).filter(|ix| ix.ptr == ptr && ix.len == len).and_then(|ix| ix.by_hash.as_ref()) {
+                let Some(at) = by.get(&h) else { return Ok(None) };
+                let same = |at: &&u32| self.map_entry(receiver, **at as usize).is_some_and(|(k, _)| k == key || self.key_equals(k, key));
+                if let Some(at) = at.iter().find(same) { return Ok(Some(*at as usize)); }
+            }
+        }
+        let snapshot = self.hm_snapshot(receiver, pc)?;
+        Ok(self.map_pos_in(receiver, &snapshot, key, pc))
+    }
+
+    fn map_entry(&self, receiver: u32, at: usize) -> Option<(u32, u32)> {
+        match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::RustHashMap(v)) => v.get(at).copied(),
+            _ => None,
+        }
+    }
+
+    fn map_pos_in(&mut self, receiver: u32, snapshot: &[(u32, u32)], key: u32, pc: usize) -> Option<usize> {
+        if let Some(r) = self.map_pos_indexed(receiver, snapshot, key) {
+            return r;
+        }
+        self.map_pos(snapshot, key, pc)
+    }
+
+    fn map_pos(&mut self, snapshot: &[(u32, u32)], key: u32, pc: usize) -> Option<usize> {
+        for (i, (k, _)) in snapshot.iter().enumerate() {
+            if self.key_equals_mut(*k, key, pc) {
+                return Some(i);
+            }
+        }
+        None
     }
 
     fn hm_entries_mut(
@@ -15558,6 +18190,7 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        self.map_index.remove(&receiver);
         let idx = (receiver - 1) as usize;
         {
             let obj = self
@@ -15580,17 +18213,27 @@ impl Vm {
         }
     }
 
+    /// Copy of a map's entries without dropping its index (reads).
+    fn hm_snapshot(&mut self, receiver: u32, pc: usize) -> Result<Vec<(u32, u32)>, VmError> {
+        match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::RustHashMap(v)) => Ok(v.clone()),
+            _ => Ok(self.hm_entries_mut(receiver, pc)?.clone()),
+        }
+    }
+
     fn is_hashtable(&self, receiver: u32) -> bool {
         receiver != 0 && self.is_instance(receiver, "Ljava/util/Hashtable;")
     }
 
-    pub(super) fn native_hashmap_init(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_hashmap_init(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
+        self.map_index.remove(&receiver);
         let obj = self
             .heap
             .get_mut(receiver.wrapping_sub(1) as usize)
             .ok_or(VmError::BadHandle { handle: receiver, pc })?;
         obj.kind = ObjectKind::RustHashMap(Vec::new());
+        if sig == "(Ljava/util/Map;)V" { return self.native_hashmap_put_all(args, pc); }
         Ok(Outcome::ReturnVoid)
     }
 
@@ -15636,16 +18279,11 @@ impl Vm {
                 if source == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                let entries = match self.object(source).map(|o| &o.kind) {
-                    Some(ObjectKind::RustHashMap(v)) => v.clone(),
-                    Some(ObjectKind::RustTreeMap { entries, .. }) => entries.clone(),
-                    Some(ObjectKind::RustEnumMap { entries, .. }) => entries.clone(),
-                    _ => Vec::new(),
-                };
-                (entries, false)
+                (self.any_map_entries(source)?, false)
             }
             _ => (Vec::new(), false),
         };
+        self.map_index.remove(&receiver);
         let obj = self
             .heap
             .get_mut((receiver - 1) as usize)
@@ -15689,13 +18327,27 @@ impl Vm {
     }
 
     fn lhm_before_insert(&mut self, receiver: u32, pc: usize) -> Result<(), VmError> {
-        let snapshot: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
-        let Some((eldest_key, eldest_value)) = snapshot.first().copied() else {
+        // LinkedHashMap.removeEldestEntry is `return false` unless the
+        // app subclass overrides it (LRU caches).
+        let class = self.object_class(receiver).unwrap_or("").to_string();
+        let overridden = self
+            .find_method_declaring(&class, "removeEldestEntry", "(Ljava/util/Map$Entry;)Z")
+            .is_some_and(|(declaring, m)| {
+                !declaring.starts_with("Ljava/") && matches!(m.kind, crate::object::MethodKind::Code { .. })
+            });
+        if !overridden {
+            return Ok(());
+        }
+        let eldest = match self.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::RustHashMap(v)) => v.first().copied(),
+            _ => self.hm_entries_mut(receiver, pc)?.first().copied(),
+        };
+        let Some((eldest_key, eldest_value)) = eldest else {
             return Ok(());
         };
         let entry_h = self.push_object(Object {
             class: "Ljava/util/HashMap$Entry;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustMapEntry {
                 key: eldest_key,
                 value: eldest_value,
@@ -15728,10 +18380,10 @@ impl Vm {
         if source == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let elems = self.collection_elems_snapshot(source).unwrap_or_default();
+        let elems = self.collection_elems_snapshot_mut(source).unwrap_or_default();
         let mut deduped: Vec<u32> = Vec::new();
         for e in elems {
-            if !deduped.iter().any(|x| self.key_equals(*x, e)) {
+            if !deduped.iter().any(|x| self.key_equals_mut(*x, e, pc)) {
                 deduped.push(e);
             }
         }
@@ -15779,16 +18431,6 @@ impl Vm {
         }
     }
 
-    fn idhm_source_entries(&self, source: u32) -> Vec<(u32, u32)> {
-        match self.object(source).map(|o| &o.kind) {
-            Some(ObjectKind::RustHashMap(v)) => v.clone(),
-            Some(ObjectKind::RustIdentityHashMap(v)) => v.clone(),
-            Some(ObjectKind::RustTreeMap { entries, .. }) => entries.clone(),
-            Some(ObjectKind::RustEnumMap { entries, .. }) => entries.clone(),
-            _ => Vec::new(),
-        }
-    }
-
     pub(super) fn native_identity_hashmap_init(
         &mut self,
         args: &[u32],
@@ -15811,7 +18453,7 @@ impl Vm {
                 if source == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                self.idhm_source_entries(source)
+                self.any_map_entries(source)?
             }
             _ => Vec::new(),
         };
@@ -15903,7 +18545,7 @@ impl Vm {
                 if source == 0 {
                     return Err(VmError::NullPointer { pc });
                 }
-                for (k, v) in self.idhm_source_entries(source) {
+                for (k, v) in self.any_map_entries(source)? {
                     self.idhm_put(receiver, k, v, pc)?;
                 }
                 Ok(Outcome::ReturnVoid)
@@ -15925,10 +18567,11 @@ impl Vm {
                 let keys: Vec<u32> = entries.iter().map(|(k, _)| *k).collect();
                 let h = self.push_object(Object {
                     class: "Ljava/util/IdentityHashMap$KeySet;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCollectionView(keys),
                     marked: false,
                 });
+                self.set_obj_field(h, "Ljava/util/IdentityHashMap$KeySet;", "__map", "Ljava/lang/Object;", args[0]);
                 Ok(Outcome::ReturnObject(h))
             }
             "values" => {
@@ -15936,17 +18579,18 @@ impl Vm {
                 let values: Vec<u32> = entries.iter().map(|(_, v)| *v).collect();
                 let h = self.push_object(Object {
                     class: "Ljava/util/IdentityHashMap$Values;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCollectionView(values),
                     marked: false,
                 });
+                self.set_obj_field(h, "Ljava/util/IdentityHashMap$Values;", "__map", "Ljava/lang/Object;", args[0]);
                 Ok(Outcome::ReturnObject(h))
             }
             "entrySet" => {
                 let entries: Vec<(u32, u32)> = self.idhm_entries_mut(receiver, pc)?.clone();
                 let h = self.push_object(Object {
                     class: "Ljava/util/IdentityHashMap$EntrySet;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustEntrySet(entries),
                     marked: false,
                 });
@@ -16026,15 +18670,6 @@ impl Vm {
         Ok(())
     }
 
-    fn map_source_entries(&self, h: u32) -> Vec<(u32, u32)> {
-        match self.object(h).map(|o| &o.kind) {
-            Some(ObjectKind::RustHashMap(v)) => v.clone(),
-            Some(ObjectKind::RustTreeMap { entries, .. }) => entries.clone(),
-            Some(ObjectKind::RustEntrySet(v)) => v.clone(),
-            _ => Vec::new(),
-        }
-    }
-
     fn tm_insert(&mut self, entries: &mut Vec<(u32, u32)>, comparator: u32, key: u32, value: u32, pc: usize) -> Result<u32, VmError> {
         if entries.is_empty() {
             entries.push((key, value));
@@ -16053,7 +18688,7 @@ impl Vm {
     fn tm_alloc_map(&mut self, entries: Vec<(u32, u32)>, comparator: u32) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/TreeMap;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustTreeMap { entries, comparator },
             marked: false,
         })
@@ -16062,7 +18697,7 @@ impl Vm {
     fn ts_alloc_set(&mut self, elems: Vec<u32>, comparator: u32) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/TreeSet;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustTreeSet { elems, comparator },
             marked: false,
         })
@@ -16085,7 +18720,7 @@ impl Vm {
                         comparator = *c;
                     }
                 }
-                let src_entries = self.map_source_entries(src);
+                let src_entries = self.any_map_entries(src)?;
                 for (k, v) in src_entries {
                     self.tm_insert(&mut entries, comparator, k, v, pc)?;
                 }
@@ -16094,6 +18729,16 @@ impl Vm {
         }
         self.tm_store(receiver, entries, comparator, pc)?;
         Ok(Outcome::ReturnVoid)
+    }
+
+    /// Immutable snapshot entry (TreeMap's navigation results).
+    fn tm_entry_object(&mut self, key: u32, value: u32) -> u32 {
+        self.push_object(Object {
+            class: "Ljava/util/HashMap$Entry;".into(),
+            fields: Default::default(),
+            kind: ObjectKind::RustMapEntry { key, value },
+            marked: false,
+        })
     }
 
     pub(super) fn native_treemap_fn(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
@@ -16137,13 +18782,13 @@ impl Vm {
             }
             "containsValue" => {
                 let target = args.get(1).copied().unwrap_or(0);
-                let found = entries.iter().any(|(_, v)| self.key_equals(*v, target));
+                let found = entries.iter().any(|(_, v)| self.key_equals_mut(*v, target, pc));
                 Ok(Outcome::ReturnInt(found as i32))
             }
             "putAll" => {
                 let src = args.get(1).copied().unwrap_or(0);
                 if src == 0 { return Err(VmError::NullPointer { pc }); }
-                let src_entries = self.map_source_entries(src);
+                let src_entries = self.any_map_entries(src)?;
                 let (mut entries, comparator) = self.tm_entries(receiver, pc)?;
                 for (k, v) in src_entries {
                     self.tm_insert(&mut entries, comparator, k, v, pc)?;
@@ -16165,10 +18810,54 @@ impl Vm {
                 if entries.is_empty() { return Err(VmError::NoSuchElement); }
                 Ok(Outcome::ReturnObject(entries[entries.len() - 1].0))
             }
+            // NavigableMap / NavigableSet queries over the sorted entries.
+            "ceilingKey" | "ceilingEntry" | "floorKey" | "floorEntry" | "higherKey" | "higherEntry"
+            | "lowerKey" | "lowerEntry" | "ceiling" | "floor" | "higher" | "lower" => {
+                let key = args.get(1).copied().unwrap_or(0);
+                if key == 0 && comparator == 0 {
+                    return Err(VmError::NullPointer { pc });
+                }
+                let mut found: Option<usize> = None;
+                let op = name.trim_end_matches("Key").trim_end_matches("Entry");
+                for (i, (k, _)) in entries.iter().enumerate() {
+                    let c = self.tm_compare(comparator, *k, key, pc)?;
+                    match op {
+                        "ceiling" if c >= 0 => { found = Some(i); break; }
+                        "higher" if c > 0 => { found = Some(i); break; }
+                        "floor" if c <= 0 => found = Some(i),
+                        "lower" if c < 0 => found = Some(i),
+                        _ => {}
+                    }
+                }
+                let Some(i) = found else { return Ok(Outcome::ReturnObject(0)) };
+                let (k, v) = entries[i];
+                if name.ends_with("Entry") {
+                    Ok(Outcome::ReturnObject(self.tm_entry_object(k, v)))
+                } else {
+                    Ok(Outcome::ReturnObject(k))
+                }
+            }
+            "firstEntry" | "lastEntry" | "pollFirstEntry" | "pollLastEntry" | "pollFirst" | "pollLast" => {
+                if entries.is_empty() {
+                    return Ok(Outcome::ReturnObject(0));
+                }
+                let i = if name.contains("First") { 0 } else { entries.len() - 1 };
+                let (k, v) = entries[i];
+                if name.starts_with("poll") {
+                    let (mut e, comparator) = self.tm_entries(receiver, pc)?;
+                    e.remove(i);
+                    self.tm_store(receiver, e, comparator, pc)?;
+                }
+                if name.ends_with("Entry") {
+                    Ok(Outcome::ReturnObject(self.tm_entry_object(k, v)))
+                } else {
+                    Ok(Outcome::ReturnObject(k))
+                }
+            }
             "comparator" => Ok(Outcome::ReturnObject(comparator)),
             "clone" => Ok(Outcome::ReturnObject(self.tm_alloc_map(entries, comparator))),
             "entrySet" => {
-                let mut fields: HashMap<FieldKey, u32> = HashMap::new();
+                let mut fields: crate::object::FieldMap = Default::default();
                 fields.insert(
                     (
                         "Ljava/util/HashMap$EntrySet;".to_string(),
@@ -16189,20 +18878,22 @@ impl Vm {
                 let keys: Vec<u32> = entries.iter().map(|(k, _)| *k).collect();
                 let h = self.push_object(Object {
                     class: "Ljava/util/HashMap$KeySet;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCollectionView(keys),
                     marked: false,
                 });
+                self.set_obj_field(h, "Ljava/util/HashMap$KeySet;", "__map", "Ljava/lang/Object;", args[0]);
                 Ok(Outcome::ReturnObject(h))
             }
             "values" => {
                 let values: Vec<u32> = entries.iter().map(|(_, v)| *v).collect();
                 let h = self.push_object(Object {
                     class: "Ljava/util/HashMap$Values;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCollectionView(values),
                     marked: false,
                 });
+                self.set_obj_field(h, "Ljava/util/HashMap$Values;", "__map", "Ljava/lang/Object;", args[0]);
                 Ok(Outcome::ReturnObject(h))
             }
             "headMap" | "tailMap" => {
@@ -16237,21 +18928,13 @@ impl Vm {
                 if receiver == other {
                     return Ok(Outcome::ReturnInt(1));
                 }
-                let eq = match self.object(other).map(|o| &o.kind) {
-                    Some(ObjectKind::RustTreeMap { entries: oe, .. }) => {
-                        entries.len() == oe.len()
-                            && entries.iter().all(|(k, v)| {
-                                oe.iter().any(|(ok, ov)| self.key_equals(*ok, *k) && self.key_equals(*ov, *v))
-                            })
-                    }
-                    Some(ObjectKind::RustHashMap(oe)) => {
-                        entries.len() == oe.len()
-                            && entries.iter().all(|(k, v)| {
-                                oe.iter().any(|(ok, ov)| self.key_equals(*ok, *k) && self.key_equals(*ov, *v))
-                            })
-                    }
-                    _ => false,
+                let theirs = match self.object(other).map(|o| &o.kind) {
+                    Some(ObjectKind::RustTreeMap { entries: oe, .. }) | Some(ObjectKind::RustHashMap(oe)) => Some(oe.clone()),
+                    _ => None,
                 };
+                let eq = theirs.is_some_and(|oe| entries.len() == oe.len() && entries.iter().all(|(k, v)| {
+                    oe.iter().any(|(ok, ov)| self.key_equals_mut(*ok, *k, pc) && self.key_equals_mut(*ov, *v, pc))
+                }));
                 Ok(Outcome::ReturnInt(eq as i32))
             }
             "hashCode" => {
@@ -16284,7 +18967,7 @@ impl Vm {
                         comparator = *c;
                     }
                 }
-                let src_elems = self.collection_elems_snapshot(src).unwrap_or_default();
+                let src_elems = self.collection_elems_snapshot_mut(src).unwrap_or_default();
                 for e in src_elems {
                     if elems.is_empty() {
                         elems.push(e);
@@ -16328,7 +19011,7 @@ impl Vm {
             "addAll" => {
                 let src = args.get(1).copied().unwrap_or(0);
                 if src == 0 { return Err(VmError::NullPointer { pc }); }
-                let src_elems = self.collection_elems_snapshot(src).unwrap_or_default();
+                let src_elems = self.collection_elems_snapshot_mut(src).unwrap_or_default();
                 let (mut elems, comparator) = self.ts_elems(receiver, pc)?;
                 let mut changed = false;
                 for e in src_elems {
@@ -16425,7 +19108,7 @@ impl Vm {
                 let eq = match snap(self, other) {
                     Some(oe) => {
                         elems.len() == oe.len()
-                            && elems.iter().all(|e| oe.iter().any(|o| self.key_equals(*o, *e)))
+                            && elems.iter().all(|e| oe.iter().any(|o| self.key_equals_mut(*o, *e, pc)))
                     }
                     None => false,
                 };
@@ -16450,7 +19133,7 @@ impl Vm {
         };
         self.push_object(Object {
             class: class.into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustReverseComparator(wrapped),
             marked: false,
         })
@@ -16477,6 +19160,10 @@ impl Vm {
             "compare" => {
                 let a = args.get(1).copied().unwrap_or(0);
                 let b = args.get(2).copied().unwrap_or(0);
+                if self.object_class(receiver) == Some("Ljava/lang/String$CaseInsensitiveComparator;") {
+                    if a == 0 || b == 0 { return Err(VmError::NullPointer { pc }); }
+                    return self.call_instance(a, "compareToIgnoreCase", "(Ljava/lang/String;)I", &[a, b]);
+                }
                 let c = self.tm_compare(wrapped, b, a, pc)?;
                 Ok(Outcome::ReturnInt(c))
             }
@@ -16578,7 +19265,7 @@ impl Vm {
     fn em_alloc(&mut self, key_type: String, entries: Vec<(u32, u32)>) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/EnumMap;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustEnumMap { key_type, entries },
             marked: false,
         })
@@ -16607,7 +19294,7 @@ impl Vm {
                     self.em_store(receiver, key_type, entries, pc)?;
                     return Ok(Outcome::ReturnVoid);
                 }
-                let src_entries = self.map_source_entries(src);
+                let src_entries = self.any_map_entries(src)?;
                 if src_entries.is_empty() {
                     return Err(VmError::IllegalArgument(String::new()));
                 }
@@ -16644,7 +19331,7 @@ impl Vm {
             "putAll" => {
                 let src = args.get(1).copied().unwrap_or(0);
                 if src == 0 { return Err(VmError::NullPointer { pc }); }
-                let src_entries = self.map_source_entries(src);
+                let src_entries = self.any_map_entries(src)?;
                 let (kt, mut entries) = self.em_entries(receiver, pc)?;
                 for (k, v) in src_entries {
                     self.em_validate(&kt, k, pc)?;
@@ -16702,24 +19389,26 @@ impl Vm {
                 let keys: Vec<u32> = entries.iter().map(|(k, _)| *k).collect();
                 let h = self.push_object(Object {
                     class: "Ljava/util/HashMap$KeySet;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCollectionView(keys),
                     marked: false,
                 });
+                self.set_obj_field(h, "Ljava/util/HashMap$KeySet;", "__map", "Ljava/lang/Object;", args[0]);
                 Ok(Outcome::ReturnObject(h))
             }
             "values" => {
                 let values: Vec<u32> = entries.iter().map(|(_, v)| *v).collect();
                 let h = self.push_object(Object {
                     class: "Ljava/util/HashMap$Values;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCollectionView(values),
                     marked: false,
                 });
+                self.set_obj_field(h, "Ljava/util/HashMap$Values;", "__map", "Ljava/lang/Object;", args[0]);
                 Ok(Outcome::ReturnObject(h))
             }
             "entrySet" => {
-                let mut fields: HashMap<FieldKey, u32> = HashMap::new();
+                let mut fields: crate::object::FieldMap = Default::default();
                 fields.insert(
                     (
                         "Ljava/util/HashMap$EntrySet;".to_string(),
@@ -16789,7 +19478,7 @@ impl Vm {
     fn es_alloc(&mut self, element_type: String, elems: Vec<u32>) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/EnumSet;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustEnumSet { element_type, elems },
             marked: false,
         })
@@ -16859,7 +19548,7 @@ impl Vm {
                 if let Ok((element_type, elems)) = self.es_entries(src, pc) {
                     return Ok(Outcome::ReturnObject(self.es_alloc(element_type, elems)));
                 }
-                let src_elems = self.collection_elems_snapshot(src).unwrap_or_default();
+                let src_elems = self.collection_elems_snapshot_mut(src).unwrap_or_default();
                 if src_elems.is_empty() {
                     return Err(VmError::IllegalArgument(String::new()));
                 }
@@ -17041,7 +19730,7 @@ impl Vm {
                 let observer = args.get(1).copied().unwrap_or(0);
                 if observer == 0 { return Err(VmError::NullPointer { pc }); }
                 let (mut observers, changed) = self.obs_state(receiver, pc)?;
-                if !observers.iter().any(|o| self.key_equals(*o, observer)) {
+                if !observers.iter().any(|o| self.key_equals_mut(*o, observer, pc)) {
                     observers.push(observer);
                 }
                 self.obs_store(receiver, observers, changed, pc)?;
@@ -17050,7 +19739,7 @@ impl Vm {
             "deleteObserver" => {
                 let observer = args.get(1).copied().unwrap_or(0);
                 let (mut observers, changed) = self.obs_state(receiver, pc)?;
-                if let Some(pos) = observers.iter().position(|o| self.key_equals(*o, observer)) {
+                if let Some(pos) = observers.iter().position(|o| self.key_equals_mut(*o, observer, pc)) {
                     observers.remove(pos);
                 }
                 self.obs_store(receiver, observers, changed, pc)?;
@@ -17115,7 +19804,7 @@ impl Vm {
         Ok(Outcome::ReturnVoid)
     }
 
-    fn fmt_default_locale(&mut self) -> u32 {
+    pub(crate) fn fmt_default_locale(&mut self) -> u32 {
         match self.native_locale_fn(&[], "getDefault", 0) {
             Ok(Outcome::ReturnObject(h)) => h,
             _ => 0,
@@ -17315,6 +20004,49 @@ impl Vm {
         }
     }
 
+    /// Operaciones condicionales de `Map`/`ConcurrentMap` (java.util, API 24):
+    /// `putIfAbsent` no pisa el valor existente, `replace` no inserta y
+    /// `remove(k, v)` compara el valor.
+    pub(super) fn native_map_conditional(&mut self, args: &[u32], sig: &str, name: &str, pc: usize) -> Result<Outcome, VmError> {
+        const OO: &str = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        const O: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
+        let receiver = args.first().copied().unwrap_or(0);
+        let key = args.get(1).copied().unwrap_or(0);
+        let arg = args.get(2).copied().unwrap_or(0);
+        if receiver == 0 { return Err(VmError::NullPointer { pc }); }
+        let obj = |o: Outcome| match o { Outcome::ReturnObject(h) => h, _ => 0 };
+        let has = matches!(self.call_instance(receiver, "containsKey", "(Ljava/lang/Object;)Z", &[receiver, key])?, Outcome::ReturnInt(v) if v != 0);
+        let old = if has { obj(self.call_instance(receiver, "get", O, &[receiver, key])?) } else { 0 };
+        match (name, sig) {
+            ("getOrDefault", _) => Ok(Outcome::ReturnObject(if has { old } else { arg })),
+            ("putIfAbsent", _) => {
+                if old == 0 { self.call_instance(receiver, "put", OO, &[receiver, key, arg])?; }
+                Ok(Outcome::ReturnObject(old))
+            }
+            ("computeIfAbsent", _) => {
+                if old != 0 { return Ok(Outcome::ReturnObject(old)); }
+                let v = obj(self.call_instance(arg, "apply", O, &[arg, key])?);
+                if v != 0 { self.call_instance(receiver, "put", OO, &[receiver, key, v])?; }
+                Ok(Outcome::ReturnObject(v))
+            }
+            ("replace", OO) => {
+                if has { self.call_instance(receiver, "put", OO, &[receiver, key, arg])?; }
+                Ok(Outcome::ReturnObject(old))
+            }
+            ("replace", _) | ("remove", _) => {
+                let same = has && self.java_equals_of(old, arg, pc);
+                if same && name == "replace" {
+                    let new = args.get(3).copied().unwrap_or(0);
+                    self.call_instance(receiver, "put", OO, &[receiver, key, new])?;
+                } else if same {
+                    self.call_instance(receiver, "remove", O, &[receiver, key])?;
+                }
+                Ok(Outcome::ReturnInt(same as i32))
+            }
+            _ => Err(VmError::NoSuchMethod(format!("Map.{name}{sig}"))),
+        }
+    }
+
     pub(super) fn native_hashmap_put(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let key = args.get(1).copied().unwrap_or(0);
@@ -17323,11 +20055,16 @@ impl Vm {
             return Err(VmError::NullPointer { pc });
         }
         let linked = self.is_instance(receiver, "Ljava/util/LinkedHashMap;");
-        let snapshot: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
-        let pos = snapshot.iter().position(|(k, _)| self.key_equals(*k, key));
+        let pos = self.map_find(receiver, key, pc)?;
         match pos {
             Some(i) => {
                 let make_tail = linked && self.lhm_access_order(receiver);
+                if !make_tail {
+                    // Cambiar un valor no mueve las claves: el índice sigue.
+                    if let Some(ObjectKind::RustHashMap(v)) = self.heap.get_mut(receiver as usize - 1).map(|o| &mut o.kind) {
+                        if let Some(e) = v.get_mut(i) { return Ok(Outcome::ReturnObject(std::mem::replace(&mut e.1, value))); }
+                    }
+                }
                 let entries = self.hm_entries_mut(receiver, pc)?;
                 if make_tail {
                     let (k, old) = entries.remove(i);
@@ -17341,8 +20078,14 @@ impl Vm {
                 if linked {
                     self.lhm_before_insert(receiver, pc)?;
                 }
+                let before = self.map_vec_id(receiver);
+                let index = self.map_index.remove(&receiver);
                 let entries = self.hm_entries_mut(receiver, pc)?;
                 entries.push((key, value));
+                if let (Some(before), Some(ix)) = (before, index) {
+                    self.map_index.insert(receiver, ix);
+                    self.map_index_appended(receiver, before, key);
+                }
                 Ok(Outcome::ReturnObject(0))
             }
         }
@@ -17354,11 +20097,10 @@ impl Vm {
         if self.is_hashtable(receiver) && key == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let snapshot: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
-        let pos = snapshot.iter().position(|(k, _)| self.key_equals(*k, key));
+        let pos = self.map_find(receiver, key, pc)?;
         match pos {
             Some(i) => {
-                let value = snapshot[i].1;
+                let value = self.map_entry(receiver, i).map_or(0, |e| e.1);
                 if self.is_instance(receiver, "Ljava/util/LinkedHashMap;")
                     && self.lhm_access_order(receiver)
                 {
@@ -17382,8 +20124,7 @@ impl Vm {
         if self.is_hashtable(receiver) && key == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let snapshot: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
-        let found = snapshot.iter().any(|(k, _)| self.key_equals(*k, key));
+        let found = self.map_find(receiver, key, pc)?.is_some();
         Ok(Outcome::ReturnInt(found as i32))
     }
 
@@ -17393,8 +20134,8 @@ impl Vm {
         if self.is_hashtable(receiver) && key == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let snapshot: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
-        let pos = snapshot.iter().position(|(k, _)| self.key_equals(*k, key));
+        let snapshot: Vec<(u32, u32)> = self.hm_snapshot(receiver, pc)?;
+        let pos = self.map_pos_in(receiver, &snapshot, key, pc);
         match pos {
             Some(i) => {
                 let (_, v) = self.hm_entries_mut(receiver, pc)?.remove(i);
@@ -17413,9 +20154,10 @@ impl Vm {
             Some(ObjectKind::RustIterator { items, pos, .. }) => {
                 Ok(Outcome::ReturnInt((*pos < items.len()) as i32))
             }
-            _ => Err(VmError::NoSuchMethod(
-                "hasNext called on non-Iterator receiver".into(),
-            )),
+            _ => Err(VmError::NoSuchMethod(format!(
+                "hasNext called on non-Iterator receiver {:?}",
+                self.object_class(receiver)
+            ))),
         }
     }
 
@@ -17448,13 +20190,50 @@ impl Vm {
         self.new_iterator_for(None, items)
     }
 
-    fn new_iterator_for(&mut self, parent: Option<u32>, items: Vec<u32>) -> u32 {
+    pub(crate) fn new_iterator_for(&mut self, parent: Option<u32>, items: Vec<u32>) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/Iterator;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustIterator { items, pos: 0, parent, last: None, unmodifiable: false },
                     marked: false,
         })
+    }
+
+    /// Mapa detrás de una vista keySet()/values(), y si es la de claves.
+    fn view_map(&self, view: u32) -> Option<(u32, bool)> {
+        let class = self.object_class(view)?;
+        let map = self.obj_field(view, class, "__map", "Ljava/lang/Object;");
+        (map != 0).then(|| (map, class.ends_with("$KeySet;")))
+    }
+
+    /// Elementos que tiene ahora un keySet() o values(): en Java son vistas
+    /// del mapa y ven lo que se añade después de pedirlas.
+    fn live_view(&self, view: u32) -> Option<Vec<u32>> {
+        let o = self.object(view)?;
+        if !matches!(o.kind, ObjectKind::RustCollectionView(_)) { return None; }
+        let map = self.obj_field(view, &o.class, "__map", "Ljava/lang/Object;");
+        let pairs = match self.object(map).map(|m| &m.kind)? {
+            ObjectKind::RustHashMap(v) | ObjectKind::RustIdentityHashMap(v) => v,
+            ObjectKind::RustTreeMap { entries, .. } | ObjectKind::RustEnumMap { entries, .. } => entries,
+            _ => return None,
+        };
+        let keys = o.class.ends_with("$KeySet;");
+        Some(pairs.iter().map(|(k, v)| if keys { *k } else { *v }).collect())
+    }
+
+    /// Pone al día una vista antes de usarla.
+    pub(crate) fn refresh_view(&mut self, view: u32) {
+        let Some(now) = self.live_view(view) else { return };
+        if let Some(ObjectKind::RustCollectionView(v)) = self.heap.get_mut(view as usize - 1).map(|o| &mut o.kind) { *v = now; }
+    }
+
+    fn map_pairs(&self, map: u32) -> Option<Vec<(u32, u32)>> {
+        match &self.object(map)?.kind {
+            ObjectKind::RustHashMap(v) | ObjectKind::RustIdentityHashMap(v) => Some(v.clone()),
+            ObjectKind::RustTreeMap { entries, .. } | ObjectKind::RustEnumMap { entries, .. } => Some(entries.clone()),
+            ObjectKind::RustWrappedCollection { target, .. } => self.map_pairs(*target),
+            _ => None,
+        }
     }
 
     fn remove_from_parent(
@@ -17464,6 +20243,19 @@ impl Vm {
         item: u32,
         pc: usize,
     ) -> Result<(), VmError> {
+        if let Some((map, keys)) = self.view_map(parent) {
+            // Las vistas son el propio mapa visto de otra forma.
+            let side = |p: &(u32, u32)| if keys { p.0 } else { p.1 };
+            let pairs = self.map_pairs(map).unwrap_or_default();
+            let at = pairs.get(idx).filter(|p| side(p) == item).or_else(|| pairs.iter().find(|p| side(p) == item)).copied();
+            if let Some((k, _)) = at {
+                self.call_instance(map, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", &[map, k])?;
+            }
+            if let Some(ObjectKind::RustCollectionView(v)) = self.heap.get_mut((parent - 1) as usize).map(|o| &mut o.kind) {
+                if idx < v.len() { v.remove(idx); }
+            }
+            return Ok(());
+        }
         enum Peek {
             Wrapped(u32),
             Map,
@@ -17496,7 +20288,8 @@ impl Vm {
                     Some(ObjectKind::RustHashMap(v)) => v.clone(),
                     _ => Vec::new(),
                 };
-                if let Some(pos) = entries.iter().position(|(k, _)| self.key_equals(*k, key)) {
+                if let Some(pos) = entries.iter().position(|(k, _)| self.key_equals_mut(*k, key, pc)) {
+                    self.map_index.remove(&parent);
                     if let Some(obj) = self.heap.get_mut((parent - 1) as usize) {
                         if let ObjectKind::RustHashMap(v) = &mut obj.kind {
                             v.remove(pos);
@@ -17514,7 +20307,7 @@ impl Vm {
                 let keys: Vec<u32> = entries.iter().map(|(k, _)| *k).collect();
                 let pos = match self.tm_find(&keys, comparator, key, pc) {
                     Ok(Ok(i)) => Some(i),
-                    _ => entries.iter().position(|(k, _)| self.key_equals(*k, key)),
+                    _ => entries.iter().position(|(k, _)| self.key_equals_mut(*k, key, pc)),
                 };
                 if let Some(pos) = pos {
                     let (mut entries, comparator) = self.tm_entries(parent, pc)?;
@@ -17611,7 +20404,10 @@ impl Vm {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let items = self.collection_elems_snapshot(receiver).unwrap_or_default();
+        let items = match self.collection_elems_snapshot(receiver) {
+            Some(v) => v,
+            None => self.app_list_elems(receiver)?,
+        };
         let index = if sig.starts_with("(I") {
             args.get(1).copied().unwrap_or(0) as i32
         } else {
@@ -17627,7 +20423,7 @@ impl Vm {
     fn new_list_iterator(&mut self, parent: Option<u32>, items: Vec<u32>, pos: usize) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/ListIterator;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustIterator { items, pos, parent, last: None, unmodifiable: false },
                     marked: false,
         })
@@ -17866,7 +20662,7 @@ impl Vm {
     ) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let entries: Vec<(u32, u32)> = self.hm_entries_mut(receiver, pc)?.clone();
-        let mut fields: HashMap<FieldKey, u32> = HashMap::new();
+        let mut fields: crate::object::FieldMap = Default::default();
         fields.insert(
             (
                 "Ljava/util/HashMap$EntrySet;".to_string(),
@@ -17902,13 +20698,16 @@ impl Vm {
             }
         };
         let mut items = Vec::with_capacity(entries.len());
+        let saved_roots = self.extra_gc_roots.len();
         for (k, v) in entries {
-            items.push(self.push_object(Object {
+            let h = self.push_object(Object {
                 class: "Ljava/util/HashMap$Entry;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::RustMapEntry { key: k, value: v },
                             marked: false,
-            }));
+            });
+            self.extra_gc_roots.push(h);
+            items.push(h);
         }
         let parent = self.object(receiver).and_then(|o| {
             o.fields
@@ -17923,6 +20722,7 @@ impl Vm {
                 })
         });
         let h = self.new_iterator_for(parent, items);
+        self.extra_gc_roots.truncate(saved_roots);
         Ok(Outcome::ReturnObject(h))
     }
 
@@ -17981,20 +20781,111 @@ impl Vm {
         if inner == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        let data: Vec<u8> = match self.object(inner).map(|o| &o.kind) {
-            Some(ObjectKind::InputStream { data, pos }) => data[*pos..].to_vec(),
-            _ => {
-                return Err(VmError::NoSuchMethod(
-                    "BufferedInputStream requires an InputStream".into(),
-                ))
-            }
-        };
-        let obj = self
-            .heap
-            .get_mut(receiver.wrapping_sub(1) as usize)
-            .ok_or(VmError::BadHandle { handle: receiver, pc })?;
-        obj.kind = ObjectKind::InputStream { data, pos: 0 };
+        let size = args.get(2).copied().unwrap_or(8192) as i32;
+        if size <= 0 {
+            return Err(VmError::IllegalArgument("BufferedInputStream size <= 0".into()));
+        }
+        // Keep the native representation used by decodeStream and ZipInputStream.
+        // For a DEX-defined stream the source must be read through virtual read()
+        // on demand. Reading to EOF here would block a persistent connection.
+        if let Some(ObjectKind::InputStream { data, pos }) = self.object(inner).map(|o| &o.kind) {
+            let data = data[*pos..].to_vec();
+            let obj = self.heap.get_mut(receiver.wrapping_sub(1) as usize)
+                .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+            obj.kind = ObjectKind::InputStream { data, pos: 0 };
+        } else {
+            self.native_filter_input_init(args, pc)?;
+            // Bound the allocation even for an oversized Java buffer request.
+            let buf = self.alloc_array("[B", (size as usize).min(65536))?;
+            self.set_obj_field(receiver, "Ljava/io/BufferedInputStream;", "buf", "[B", buf);
+        }
         Ok(Outcome::ReturnVoid)
+    }
+
+    pub(super) fn native_buffered_input_fn(
+        &mut self, args: &[u32], name: &str, pc: usize,
+    ) -> Result<Outcome, VmError> {
+        const BIS: &str = "Ljava/io/BufferedInputStream;";
+        const FILTER: &str = "Ljava/io/FilterInputStream;";
+        const INPUT: &str = "Ljava/io/InputStream;";
+        let receiver = args[0];
+        if matches!(self.object(receiver).map(|o| &o.kind), Some(ObjectKind::InputStream { .. })) {
+            return match name {
+                "read" => self.native_input_read(args, pc),
+                "available" => self.native_stream_available(args, pc),
+                "mark" | "markSupported" => self.native_stream_mark(args, name),
+                "reset" => self.native_stream_reset(args, pc),
+                _ => Ok(Outcome::ReturnVoid),
+            };
+        }
+        // A live stream cannot be rewound by the memory-stream reset.
+        match name {
+            "markSupported" => return Ok(Outcome::ReturnInt(0)),
+            "mark" => return Ok(Outcome::ReturnVoid),
+            "reset" => return Err(VmError::Io("mark not supported on wrapped stream".into())),
+            _ => {}
+        }
+        let inner = self.obj_field(receiver, FILTER, "in", INPUT);
+        if name == "close" {
+            if inner != 0 {
+                self.set_obj_field(receiver, FILTER, "in", INPUT, 0);
+                self.set_obj_field(receiver, BIS, "buf", "[B", 0);
+                self.call_instance(inner, "close", "()V", &[inner])?;
+            }
+            return Ok(Outcome::ReturnVoid);
+        }
+        if inner == 0 { return Err(VmError::Io("BufferedInputStream closed".into())); }
+        let buf = self.obj_field(receiver, BIS, "buf", "[B");
+        let capacity = self.array_len_checked(buf, pc)? as u32;
+        let mut pos = self.obj_field(receiver, BIS, "pos", "I");
+        let mut count = self.obj_field(receiver, BIS, "count", "I");
+        if name == "available" {
+            let Outcome::ReturnInt(n) = self.call_instance(inner, "available", "()I", &[inner])?
+                else { return Err(VmError::Io("invalid available()".into())); };
+            return Ok(Outcome::ReturnInt(n.saturating_add((count - pos) as i32)));
+        }
+        let single = args.len() == 1;
+        let (dst, offset, want) = if single {
+            (0, 0, 1)
+        } else {
+            let len = self.array_len_checked(args[1], pc)?;
+            let off = args.get(2).copied().unwrap_or(0);
+            let want = args.get(3).copied().unwrap_or(len as u32);
+            if off as usize > len || want as usize > len - off as usize {
+                return Err(VmError::ArrayIndexOutOfBounds { index: off as i32, len, pc });
+            }
+            (args[1], off, want)
+        };
+        let mut copied = 0;
+        while copied < want {
+            if pos == count {
+                // A short read is legal. Never wait for another network packet
+                // just to fill the caller's entire destination array.
+                if copied != 0 && !matches!(
+                    self.call_instance(inner, "available", "()I", &[inner])?,
+                    Outcome::ReturnInt(n) if n > 0
+                ) { break; }
+                let n = self.call_instance(inner, "read", "([BII)I", &[inner, buf, 0, capacity])?;
+                count = match n {
+                    Outcome::ReturnInt(-1) => break,
+                    Outcome::ReturnInt(n) if n > 0 && n as u32 <= capacity => n as u32,
+                    _ => return Err(VmError::Io("invalid InputStream.read count".into())),
+                };
+                pos = 0;
+                self.set_obj_field(receiver, BIS, "count", "I", count);
+            }
+            if single {
+                let b = self.array_get(buf, pos as i32, pc)? as u8;
+                self.set_obj_field(receiver, BIS, "pos", "I", pos + 1);
+                return Ok(Outcome::ReturnInt(b as i32));
+            }
+            let n = (want - copied).min(count - pos);
+            self.native_system_arraycopy(&[buf, pos, dst, offset + copied, n], pc)?;
+            pos += n;
+            copied += n;
+            self.set_obj_field(receiver, BIS, "pos", "I", pos);
+        }
+        Ok(Outcome::ReturnInt(if copied == 0 && want != 0 { -1 } else { copied as i32 }))
     }
 
     pub(super) fn native_buffered_output_init(
@@ -18032,10 +20923,6 @@ impl Vm {
             }
             (0..len)
                 .map(|i| self.array_get(buf, offset + i, pc).map(|v| v as u8))
-                .collect::<Result<Vec<u8>, VmError>>()?
-        } else if let Some(len) = self.array_len(second) {
-            (0..len)
-                .map(|i| self.array_get(second, i as i32, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
         } else {
             vec![(second & 0xff) as u8]
@@ -18076,22 +20963,19 @@ impl Vm {
                 }
             }
         };
-        if bytes.is_empty() || inner == 0 {
-            return Ok(());
+        if inner == 0 {
+            return Err(VmError::NullPointer { pc });
         }
-        let arr = self.alloc_array("[B", bytes.len())?;
-        for (i, b) in bytes.iter().enumerate() {
-            self.array_set(arr, i as i32, *b as u64, pc)?;
+        if !bytes.is_empty() {
+            let arr = self.alloc_array("[B", bytes.len())?;
+            for (i, b) in bytes.iter().enumerate() {
+                self.array_set(arr, i as i32, *b as u64, pc)?;
+            }
+            self.call_instance(inner, "write", "([BII)V", &[inner, arr, 0, bytes.len() as u32])?;
         }
-        let inner_class = self
-            .object_class(inner)
-            .ok_or(VmError::BadHandle { handle: inner, pc })?
-            .to_string();
-        let write = self
-            .find_method(&inner_class, "write", "([BII)V")
-            .ok_or_else(|| VmError::NoSuchMethod("inner stream has no write".into()))?;
-        let len = bytes.len() as u32;
-        self.exec_method(&write, "([BII)V", &[inner, arr, 0, len], pc)?;
+        // FilterOutputStream.flush must reach the wrapped stream even
+        // when there was nothing left in this layer's buffer.
+        self.call_instance(inner, "flush", "()V", &[inner])?;
         Ok(())
     }
 
@@ -18122,7 +21006,7 @@ impl Vm {
         if inner != 0 {
             if let Some(cls) = self.object_class(inner).map(|s| s.to_string()) {
                 if let Some(close) = self.find_method(&cls, "close", "()V") {
-                    let _ = self.exec_method(&close, "()V", &[inner], pc);
+                    let _ = self.exec_method("", &close, "()V", &[inner], pc);
                 }
             }
         }
@@ -18337,6 +21221,28 @@ impl Vm {
             ("isInfinite", "(D)Z") => {
                 let d = wide_double_arg(args, 0);
                 Ok(Outcome::ReturnInt(d.is_infinite() as i32))
+            }
+            ("compare", "(FF)I") => {
+                let a = f32::from_bits(args.first().copied().unwrap_or(0));
+                let b = f32::from_bits(args.get(1).copied().unwrap_or(0));
+                Ok(Outcome::ReturnInt(a.total_cmp(&b) as i32))
+            }
+            ("compare", "(DD)I") => {
+                let a = wide_double_arg(args, 0);
+                let b = wide_double_arg(args, 2);
+                Ok(Outcome::ReturnInt(a.total_cmp(&b) as i32))
+            }
+            ("min", "(FF)F") | ("max", "(FF)F") | ("sum", "(FF)F") => {
+                let a = f32::from_bits(args.first().copied().unwrap_or(0));
+                let b = f32::from_bits(args.get(1).copied().unwrap_or(0));
+                let v = match name { "min" => a.min(b), "max" => a.max(b), _ => a + b };
+                Ok(Outcome::ReturnInt(v.to_bits() as i32))
+            }
+            ("min", "(DD)D") | ("max", "(DD)D") | ("sum", "(DD)D") => {
+                let a = wide_double_arg(args, 0);
+                let b = wide_double_arg(args, 2);
+                let v = match name { "min" => a.min(b), "max" => a.max(b), _ => a + b };
+                Ok(Outcome::ReturnWide(v.to_bits() as i64))
             }
             _ => Err(VmError::NoSuchMethod(format!(
                 "Float/Double.{name}{sig}"
@@ -18829,7 +21735,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if sig.ends_with("Ljava/lang/Integer;") {
             let h = self.push_object(Object {
                 class: "Ljava/lang/Integer;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::BoxedInt(v as i32),
                             marked: false,
             });
@@ -18852,7 +21758,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if sig.ends_with("Ljava/lang/Long;") {
             let h = self.push_object(Object {
                 class: "Ljava/lang/Long;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::BoxedLong(v),
                             marked: false,
             });
@@ -18867,7 +21773,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v = java_decode(&s, i32::MAX as u64, 2_147_483_648)?;
         let h = self.push_object(Object {
             class: "Ljava/lang/Integer;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedInt(v as i32),
                     marked: false,
         });
@@ -18879,14 +21785,14 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v = java_decode(&s, i64::MAX as u64, 1u64 << 63)?;
         let h = self.push_object(Object {
             class: "Ljava/lang/Long;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedLong(v),
                     marked: false,
         });
         Ok(Outcome::ReturnObject(h))
     }
 
-    fn class_object_for(&mut self, desc: &str) -> Result<u32, VmError> {
+    pub(crate) fn class_object_for(&mut self, desc: &str) -> Result<u32, VmError> {
         if let Some(h) = self.class_objects.get(desc) {
             return Ok(*h);
         }
@@ -18908,12 +21814,12 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 | "Ljava/util/ListIterator;"
                 | "Ljava/util/RandomAccess;"
         );
-        if !self.classes.contains_key(desc) && !desc.starts_with('[') && !is_primitive && !known_iface {
+        if !self.classes.contains_key(desc) && !desc.starts_with('[') && !is_primitive && !known_iface && !self.adopt_platform_class(desc) {
             return Err(VmError::UnknownClass(desc.to_string()));
         }
         let h = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject(desc.to_string()),
                     marked: false,
         });
@@ -18939,7 +21845,79 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        if let Some(family) = self.collection_family(receiver) { return self.collection_hash(receiver, family, pc).map(Outcome::ReturnInt); }
         Ok(Outcome::ReturnInt(receiver as i32))
+    }
+
+    /// Qué contrato de igualdad por contenido hereda este objeto
+    /// (`AbstractList`, `AbstractSet` o `AbstractMap`), si hereda alguno.
+    fn collection_family(&self, h: u32) -> Option<&'static str> {
+        let o = self.object(h)?;
+        if !matches!(o.kind, ObjectKind::Ordinary | ObjectKind::RustArrayList(_) | ObjectKind::RustVector { .. } | ObjectKind::RustAsListArray(_)
+            | ObjectKind::RustHashMap(_) | ObjectKind::RustHashSet(_) | ObjectKind::RustCollectionView(_) | ObjectKind::RustEntrySet(_)
+            | ObjectKind::RustTreeMap { .. } | ObjectKind::RustTreeSet { .. }) { return None; }
+        // La clase del sistema de la que viene: la propia o una superior.
+        let mut at = o.class.as_str();
+        while !at.starts_with("Ljava/") { at = self.classes.get(at)?.superclass.as_deref()?; }
+        if at == "Ljava/lang/Object;" { return None; }
+        ["Ljava/util/List;", "Ljava/util/Set;", "Ljava/util/Map;"].into_iter().find(|f| self.class_assignable(at, f))
+    }
+
+    /// Tamaño de cualquier colección, también una de la app.
+    fn any_len(&mut self, coll: u32) -> Result<usize, VmError> {
+        if let Some(n) = self.collection_len(coll) { return Ok(n); }
+        Ok(match self.call_instance(coll, "size", "()I", &[coll])? { Outcome::ReturnInt(n) => n.max(0) as usize, _ => 0 })
+    }
+
+    /// Parejas clave-valor de cualquier `Map`, también uno de la app.
+    pub(crate) fn any_map_entries(&mut self, map: u32) -> Result<Vec<(u32, u32)>, VmError> {
+        match self.object(map).map(|o| &o.kind) {
+            Some(ObjectKind::RustHashMap(v) | ObjectKind::RustEntrySet(v) | ObjectKind::RustIdentityHashMap(v)) => return Ok(v.clone()),
+            Some(ObjectKind::RustTreeMap { entries, .. } | ObjectKind::RustEnumMap { entries, .. }) => return Ok(entries.clone()),
+            Some(ObjectKind::RustWrappedCollection { target, .. }) => { let t = *target; return self.any_map_entries(t); }
+            _ => {}
+        }
+        let Outcome::ReturnObject(set) = self.call_instance(map, "entrySet", "()Ljava/util/Set;", &[map])? else { return Ok(Vec::new()) };
+        if let Some(ObjectKind::RustEntrySet(v)) = self.object(set).map(|o| &o.kind) { return Ok(v.clone()); }
+        let mut out = Vec::new();
+        for e in self.collection_elems_snapshot_mut(set).unwrap_or_default() {
+            let mut part = |name: &str| self.call_instance(e, name, "()Ljava/lang/Object;", &[e]);
+            if let (Outcome::ReturnObject(k), Outcome::ReturnObject(v)) = (part("getKey")?, part("getValue")?) { out.push((k, v)); }
+        }
+        Ok(out)
+    }
+
+    fn collection_hash(&mut self, h: u32, family: &str, pc: usize) -> Result<i32, VmError> {
+        if family == "Ljava/util/Map;" {
+            let entries = self.any_map_entries(h)?;
+            return Ok(entries.into_iter().fold(0i32, |sum, (k, v)| sum.wrapping_add(self.java_hash_code_of(k, pc) ^ self.java_hash_code_of(v, pc))));
+        }
+        let list = family == "Ljava/util/List;";
+        let elems = self.collection_elems_snapshot_mut(h).unwrap_or_default();
+        Ok(elems.into_iter().fold(list as i32, |sum, e| {
+            let v = self.java_hash_code_of(e, pc);
+            if list { sum.wrapping_mul(31).wrapping_add(v) } else { sum.wrapping_add(v) }
+        }))
+    }
+
+    fn collection_equals(&mut self, a: u32, b: u32, family: &str, pc: usize) -> Result<bool, VmError> {
+        if !self.is_instance(b, family) { return Ok(false); }
+        if family == "Ljava/util/Map;" {
+            let (mine, theirs) = (self.any_map_entries(a)?, self.any_map_entries(b)?);
+            if mine.len() != theirs.len() { return Ok(false); }
+            for (k, v) in mine {
+                let Some((_, w)) = theirs.iter().find(|(o, _)| self.key_equals_mut(k, *o, pc)).copied() else { return Ok(false) };
+                if v != w && !self.java_equals_of(v, w, pc) { return Ok(false); }
+            }
+            return Ok(true);
+        }
+        let mine = self.collection_elems_snapshot_mut(a).unwrap_or_default();
+        let theirs = self.collection_elems_snapshot_mut(b).unwrap_or_default();
+        if mine.len() != theirs.len() { return Ok(false); }
+        if family == "Ljava/util/List;" {
+            return Ok(mine.iter().zip(&theirs).all(|(x, y)| x == y || self.java_equals_of(*x, *y, pc)));
+        }
+        Ok(mine.iter().all(|x| theirs.iter().any(|y| self.key_equals_mut(*x, *y, pc))))
     }
 
     pub(super) fn native_object_equals(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
@@ -18948,6 +21926,11 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             return Err(VmError::NullPointer { pc });
         }
         let other = args.get(1).copied().unwrap_or(0);
+        if receiver != other && other != 0 {
+            if let Some(family) = self.collection_family(receiver) {
+                return self.collection_equals(receiver, other, family, pc).map(|same| Outcome::ReturnInt(same as i32));
+            }
+        }
         Ok(Outcome::ReturnInt((receiver == other) as i32))
     }
 
@@ -18971,39 +21954,77 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         name: &str,
         pc: usize,
     ) -> Result<Outcome, VmError> {
+        const SUPPLIER: (&str, &str, &str) = ("Ljava/lang/ThreadLocal;", "a2:supplier", "Ljava/util/function/Supplier;");
+        if name == "withInitial" {
+            // ThreadLocal.withInitial(Supplier): initialValue() asks it.
+            let supplier = args.first().copied().unwrap_or(0);
+            let tl = self.alloc_object("Ljava/lang/ThreadLocal;")?;
+            if let Some(o) = self.heap.get_mut(tl.wrapping_sub(1) as usize) {
+                o.kind = ObjectKind::RustThreadLocal(Vec::new());
+            }
+            self.set_obj_field(tl, SUPPLIER.0, SUPPLIER.1, SUPPLIER.2, supplier);
+            return Ok(Outcome::ReturnObject(tl));
+        }
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        let thread = self.current_thread;
+        let lookup = |vm: &Vm| match vm.object(receiver).map(|o| &o.kind) {
+            Some(ObjectKind::RustThreadLocal(values)) => values.iter().find(|(t, _)| *t == thread).map(|(_, v)| *v),
+            _ => None,
+        };
+        let store = |vm: &mut Vm, value: Option<u32>| -> Result<(), VmError> {
+            let obj = vm
+                .heap
+                .get_mut(receiver.wrapping_sub(1) as usize)
+                .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+            if !matches!(obj.kind, ObjectKind::RustThreadLocal(_)) {
+                obj.kind = ObjectKind::RustThreadLocal(Vec::new());
+            }
+            if let ObjectKind::RustThreadLocal(values) = &mut obj.kind {
+                values.retain(|(t, _)| *t != thread);
+                if let Some(v) = value {
+                    values.push((thread, v));
+                }
+            }
+            Ok(())
+        };
         match name {
             "<init>" => {
-                let obj = self
-                    .heap
-                    .get_mut(receiver.wrapping_sub(1) as usize)
-                    .ok_or(VmError::BadHandle { handle: receiver, pc })?;
-                obj.kind = ObjectKind::RustThreadLocal(0);
+                store(self, None)?;
                 Ok(Outcome::ReturnVoid)
             }
-            "get" => Ok(Outcome::ReturnObject(
-                match self.object(receiver).map(|o| &o.kind) {
-                    Some(ObjectKind::RustThreadLocal(v)) => *v,
+            "get" => {
+                if let Some(v) = lookup(self) {
+                    return Ok(Outcome::ReturnObject(v));
+                }
+                // First get() on this thread: initialValue(), virtual so
+                // app subclasses (and withInitial) supply the value.
+                let v = match self.call_instance(receiver, "initialValue", "()Ljava/lang/Object;", &[receiver])? {
+                    Outcome::ReturnObject(h) => h,
+                    Outcome::ReturnInt(h) => h as u32,
                     _ => 0,
-                },
-            )),
-            "set" | "remove" => {
-                let value = if name == "set" {
-                    args.get(1).copied().unwrap_or(0)
-                } else {
-                    0
                 };
-                let obj = self
-                    .heap
-                    .get_mut(receiver.wrapping_sub(1) as usize)
-                    .ok_or(VmError::BadHandle { handle: receiver, pc })?;
-                obj.kind = ObjectKind::RustThreadLocal(value);
+                store(self, Some(v))?;
+                Ok(Outcome::ReturnObject(v))
+            }
+            "set" => {
+                store(self, Some(args.get(1).copied().unwrap_or(0)))?;
                 Ok(Outcome::ReturnVoid)
             }
-            "initialValue" => Ok(Outcome::ReturnObject(0)),
+            "remove" => {
+                store(self, None)?;
+                Ok(Outcome::ReturnVoid)
+            }
+            "initialValue" => {
+                let supplier = self.obj_field(receiver, SUPPLIER.0, SUPPLIER.1, SUPPLIER.2);
+                if supplier != 0 {
+                    return self.call_instance(supplier, "get", "()Ljava/lang/Object;", &[supplier]);
+                }
+                Ok(Outcome::ReturnObject(0))
+            }
+            "childValue" => Ok(Outcome::ReturnObject(args.get(1).copied().unwrap_or(0))),
             _ => Err(VmError::NoSuchMethod(format!("ThreadLocal.{name}"))),
         }
     }
@@ -19014,20 +22035,69 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        self.check_interrupt()?;
         let timeout_ms = if args.len() >= 2 { Some(args[1] as u64) } else { None };
         let timeout_ns = if args.len() >= 3 { Some(args[2] as u64) } else { None };
 
+        if crate::env_set!("A2_WAIT_TRACE") {
+            let frames: Vec<String> = self.trace_frames.iter().rev().filter(|f| !f.class_name().is_empty()).take(14)
+                .map(|f| format!("{}.{}", f.class_name(), f.method_name())).collect();
+            eprintln!("WAIT[{}] on {:?} #{receiver}:\n    {}", self.current_thread, self.object_class(receiver), frames.join("\n    "));
+        }
+        if self.threads_enabled() {
+            let ms = timeout_ms.unwrap_or(0);
+            let ns = timeout_ns.unwrap_or(0);
+            let d = std::time::Duration::from_millis(ms) + std::time::Duration::from_nanos(ns);
+            return self.sched_object_wait(receiver, Some(d));
+        }
         let monitor = self.monitors.get_or_create(receiver);
-        let thread_id = self.current_thread;
+        let thread_id = 1; // cooperative monitor owner, see lib.rs
 
         // Check if current thread owns the monitor, or if monitor is unlocked (for backward compat)
-        let mut monitor_guard = monitor.lock().unwrap();
+        let monitor_guard = &monitor;
         if !monitor_guard.is_owned_by(thread_id) && monitor_guard.lock_count() > 0 {
             return Err(VmError::IllegalMonitorState);
         }
 
-        // Wait with timeout
-        monitor_guard.wait(thread_id, timeout_ms, timeout_ns)?;
+        // Cooperative model: an inline worker waiting with no
+        // timeout and nobody to notify it (single heap, main thread
+        // is blocked inside Thread.start) would spin forever on
+        // spurious wakeups. Park it: unwind to Thread.start.
+        if !self.inline_thread_parents.is_empty() && timeout_ms.unwrap_or(0) == 0 {
+            return Err(VmError::ThreadParked);
+        }
+        // Cooperative single-heap model: nobody else can notify
+        // while the main thread blocks here (worker threads run
+        // inline and park), so an unbounded wait would deadlock
+        // the whole system (ES/Baidu latch). Java allows spurious
+        // wakeups: cap the wait and return, declared in the log.
+        let capped = match timeout_ms {
+            None | Some(0) => Some(250),
+            Some(ms) if ms > 1000 => Some(1000),
+            other => other,
+        };
+        // Any repeated wait loop whose condition never changes in
+        // the cooperative model parks instead of spinning (ES
+        // polls wait(J) forever for a worker that already failed).
+        self.spurious_waits += 1;
+        if self.spurious_waits > 200 {
+            self.log_framework("Object.wait: bucle de espera inalcanzable en modelo cooperativo, hilo aparcado".into());
+            return Err(VmError::ThreadParked);
+        }
+        if capped != timeout_ms {
+            if self.spurious_waits > 20 {
+                // Condition never becomes true in the cooperative
+                // model (worker parked/failed): park instead of
+                // spinning forever, declared.
+                self.log_framework("Object.wait: condición inalcanzable en modelo cooperativo, hilo aparcado".into());
+                return Err(VmError::ThreadParked);
+            }
+            self.log_framework(format!(
+                "Object.wait({:?}) acotado a {:?}ms: modelo cooperativo, despertar espurio permitido",
+                timeout_ms, capped
+            ));
+        }
+        monitor_guard.wait(thread_id, capped, timeout_ns)?;
 
         Ok(Outcome::ReturnVoid)
     }
@@ -19039,14 +22109,17 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
 
         let monitor = self.monitors.get_or_create(receiver);
-        let thread_id = self.current_thread;
+        let thread_id = self.monitor_tid;
+        if self.threads_enabled() {
+            self.sched_notify(receiver, false);
+        }
 
-        let mut monitor_guard = monitor.lock().unwrap();
+        let monitor_guard = &monitor;
         if !monitor_guard.is_owned_by(thread_id) && monitor_guard.lock_count() > 0 {
             return Err(VmError::IllegalMonitorState);
         }
         monitor_guard.notify(thread_id)?;
-
+        self.spurious_waits = 0;
         Ok(Outcome::ReturnVoid)
     }
 
@@ -19057,41 +22130,106 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
 
         let monitor = self.monitors.get_or_create(receiver);
-        let thread_id = self.current_thread;
+        let thread_id = self.monitor_tid;
+        if self.threads_enabled() {
+            self.sched_notify(receiver, true);
+        }
 
-        let mut monitor_guard = monitor.lock().unwrap();
+        let monitor_guard = &monitor;
         if !monitor_guard.is_owned_by(thread_id) && monitor_guard.lock_count() > 0 {
             return Err(VmError::IllegalMonitorState);
         }
         monitor_guard.notify_all(thread_id)?;
-
+        self.spurious_waits = 0;
         Ok(Outcome::ReturnVoid)
     }
 
     pub(super) fn native_thread_current(&mut self, _args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         // Get current thread ID from thread registry
         let thread_handle = self.current_thread;
-        if thread_handle == 1 || self.thread_registry.get(thread_handle).is_none() {
-            // First call - create main thread entry
-            let thread_obj = self
-                .alloc_object("Ljava/lang/Thread;")
-                .map_err(|_| VmError::BadHandle { handle: 0, pc })?;
+        if self.thread_registry.get(thread_handle).is_none() {
+            // First call - create main thread entry. A worker may have
+            // asked for the main thread first: there is only one.
+            let known = if self.on_worker() { 0 } else { self.statics.get(&MAIN_THREAD_KEY()).copied().unwrap_or(0) };
+            let thread_obj = if known != 0 {
+                known
+            } else {
+                self.alloc_object("Ljava/lang/Thread;")
+                    .map_err(|_| VmError::BadHandle { handle: 0, pc })?
+            };
             self.thread_registry.register("main".to_string(), thread_obj);
             // Mark main thread as alive since it's already running
             if let Some(thread) = self.thread_registry.get_mut(thread_obj) {
                 thread.alive = true;
+                    thread.started = true;
             }
             self.current_thread = thread_obj;
+        }
+        // Remember the UI thread's Thread object (Looper.getMainLooper()
+        // .getThread() must be it, whatever thread asks).
+        if !self.on_worker() && self.inline_thread_parents.is_empty() {
+            self.statics.entry(MAIN_THREAD_KEY()).or_insert(self.current_thread);
         }
         Ok(Outcome::ReturnObject(self.current_thread))
     }
 
+    /// Thread object of the UI (main) thread.
+    pub(crate) fn main_thread_object(&mut self) -> Result<u32, VmError> {
+        if let Some(h) = self.statics.get(&MAIN_THREAD_KEY()).copied().filter(|h| *h != 0) {
+            return Ok(h);
+        }
+        if !self.on_worker() && self.inline_thread_parents.is_empty() {
+            if let Outcome::ReturnObject(h) = self.native_thread_current(&[], 0)? {
+                return Ok(h);
+            }
+        }
+        // Asked from a worker before the UI thread ever named itself.
+        let h = self.alloc_object("Ljava/lang/Thread;")?;
+        self.thread_registry.register("main".to_string(), h);
+        if let Some(t) = self.thread_registry.get_mut(h) {
+            t.alive = true;
+            t.started = true;
+        }
+        self.statics.insert(MAIN_THREAD_KEY(), h);
+        Ok(h)
+    }
+
     pub(super) fn native_thread_sleep(&mut self, args: &[u32], _pc: usize) -> Result<Outcome, VmError> {
         // Thread.sleep(millis) or Thread.sleep(millis, nanos)
+        self.check_interrupt()?;
         let millis = args.first().copied().unwrap_or(0) as u64;
         let nanos = args.get(1).copied().unwrap_or(0);
+        // Cooperative model: a spawned thread that sleeps long is
+        // a monitor/daemon loop (ES CacheMonitor sleeps 10s forever);
+        // park it like wait() instead of blocking the UI thread
+        // forever. Short sleeps really sleep.
+        if crate::env_set!("A2_TRACE") {
+            eprintln!("[sleep] {millis}ms inline_depth={}", self.inline_thread_parents.len());
+        }
+        if self.threads_enabled() {
+            let d = std::time::Duration::from_millis(millis) + std::time::Duration::from_nanos(nanos as u64);
+            if self.on_worker() {
+                // Real thread: sleep without the baton, as long as asked.
+                self.worker_sleep(d);
+                self.check_interrupt()?;
+            } else {
+                // UI thread sleeping: workers use the time.
+                let d = d.min(std::time::Duration::from_millis(1000));
+                self.idle(d);
+            }
+            return Ok(Outcome::ReturnVoid);
+        }
+        if !self.inline_thread_parents.is_empty() && millis >= 500 {
+            return Err(VmError::ThreadParked);
+        }
+        // Main-thread long sleep would freeze the whole cooperative
+        // system (analytics retry loops); cap it, declared.
+        let millis = if millis > 1000 {
+            self.log_framework(format!("Thread.sleep({millis}ms) acotado a 1000ms en el hilo principal cooperativo"));
+            1000
+        } else { millis };
         let duration = std::time::Duration::from_millis(millis) + std::time::Duration::from_nanos(nanos as u64);
-        std::thread::sleep(duration);
+        crate::idle_sleep(duration);
         Ok(Outcome::ReturnVoid)
     }
 
@@ -19133,6 +22271,17 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 Err(_) => Ok(Outcome::ReturnObject(0)),
             },
         }
+    }
+
+    /// Class.cast: the object itself, null passes, else ClassCastException.
+    pub(super) fn native_class_cast(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let desc = self.class_receiver_desc(args, pc, "cast")?;
+        let target = args.get(1).copied().unwrap_or(0);
+        if target == 0 || desc.starts_with('[') || self.is_instance(target, &desc) {
+            return Ok(Outcome::ReturnObject(target));
+        }
+        let actual = self.object(target).map(|o| o.class.clone()).unwrap_or_default();
+        Err(VmError::ClassCast(format!("No se puede convertir {actual} a {desc}")))
     }
 
     pub(super) fn native_class_is_instance(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
@@ -19200,7 +22349,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                     "null".to_string()
                 } else if let Some(cls) = self.object_class(h).map(|s| s.to_string()) {
                     if let Some(m) = self.find_method(&cls, "toString", "()Ljava/lang/String;") {
-                        return self.exec_method(&m, "()Ljava/lang/String;", &[h], pc);
+                        return self.exec_method("", &m, "()Ljava/lang/String;", &[h], pc);
                     }
                     self.object_repr(h)
                 } else {
@@ -19422,8 +22571,8 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
     }
 
-    fn enum_field(name: &str, field_type: &str) -> android2_dex::FieldRef {
-        android2_dex::FieldRef {
+    fn enum_field(name: &str, field_type: &str) -> asteroid_dex::FieldRef {
+        asteroid_dex::FieldRef {
             class_type: "Ljava/lang/Enum;".into(),
             field_type: field_type.into(),
             name: name.into(),
@@ -19460,6 +22609,27 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         Ok(Outcome::ReturnInt(v as i32))
     }
 
+    /// Enum.compareTo (ordinal difference) and getDeclaringClass (the
+    /// enum itself, even for constants with their own body).
+    pub(super) fn native_enum_extra(&mut self, name: &str, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let Outcome::ReturnInt(own) = self.native_enum_ordinal(args, pc)? else {
+            return Err(VmError::NullPointer { pc });
+        };
+        if name == "compareTo" {
+            let Outcome::ReturnInt(other) = self.native_enum_ordinal(args.get(1..).unwrap_or(&[]), pc)? else {
+                return Err(VmError::NullPointer { pc });
+            };
+            return Ok(Outcome::ReturnInt(own - other));
+        }
+        let class = self.object_class(args[0]).map(|c| c.to_string()).unwrap_or_default();
+        let sup = self.classes.get(&class).and_then(|c| c.superclass.clone());
+        let decl = match sup {
+            Some(s) if s != "Ljava/lang/Enum;" => s,
+            _ => class,
+        };
+        Ok(Outcome::ReturnObject(self.class_object_for(&decl)?))
+    }
+
     pub(super) fn native_enum_value_of(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let class_h = args.first().copied().unwrap_or(0);
         let desc = match self.object(class_h).map(|o| &o.kind) {
@@ -19483,7 +22653,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 return Ok(Outcome::ReturnObject(h));
             }
         }
-        let dotted = desc.trim_start_matches('L').trim_end_matches(';').replace('/', ".");
+        let dotted = crate::spaces::java_name(&desc);
         Err(VmError::IllegalArgument(format!("No enum constant {dotted}.{target}")))
     }
 
@@ -19520,7 +22690,8 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             _ => format!("L{};", name.replace('.', "/")),
         };
         let h = self
-            .class_object_for(&desc)
+            .class_from(args.get(2).copied().unwrap_or(0), &desc)
+            .and_then(|d| self.class_object_for(&d))
             .map_err(|_| VmError::ClassNotFound(name.clone()))?;
         Ok(Outcome::ReturnObject(h))
     }
@@ -19544,9 +22715,9 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             "F" => "float".to_string(),
             "D" => "double".to_string(),
             "V" => "void".to_string(),
-            _ if desc.starts_with('[') => desc.replace('/', "."),
+            _ if desc.starts_with('[') => crate::spaces::plain_class(&desc).replace('/', "."),
             _ if desc.starts_with('L') && desc.ends_with(';') => {
-                desc[1..desc.len() - 1].replace('/', ".")
+                crate::spaces::java_name(&desc)
             }
             _ => desc.clone(),
         };
@@ -19571,12 +22742,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         _args: &[u32],
         _pc: usize,
     ) -> Result<Outcome, VmError> {
-        // Epoch-based approximation of the monotonic clock (stub).
-        let ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        Ok(Outcome::ReturnWide(ns))
+        Ok(Outcome::ReturnWide(self.boot_instant.elapsed().as_nanos() as i64))
     }
 
     pub(super) fn native_system_identity_hash_code(
@@ -19612,6 +22778,9 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             .heap
             .get_mut(receiver.wrapping_sub(1) as usize)
             .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+        if matches!(obj.kind, ObjectKind::Ordinary) {
+            obj.kind = ObjectKind::RustRandom { seed: 0, gauss_spare: None };
+        }
         match &mut obj.kind {
             ObjectKind::RustRandom { seed: s, gauss_spare } => {
                 *s = (seed as u64 ^ 0x5DEE_CE66D) & ((1u64 << 48) - 1);
@@ -19626,10 +22795,18 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        // SecureRandom.nextInt() y compañía: azar del sistema.
+        if self.object_class(receiver).is_some_and(|c| c != "Ljava/util/Random;" && self.class_is(c, "Ljava/security/SecureRandom;")) {
+            let b = crate::crypto::os_random(4);
+            return Ok((u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> (32 - bits)) as i32);
+        }
         let obj = self
             .heap
             .get_mut((receiver - 1) as usize)
             .ok_or(VmError::BadHandle { handle: receiver, pc })?;
+        if matches!(obj.kind, ObjectKind::Ordinary) {
+            obj.kind = ObjectKind::RustRandom { seed: 0x2545F4914F6CDD1D & ((1u64 << 48) - 1), gauss_spare: None };
+        }
         match &mut obj.kind {
             ObjectKind::RustRandom { seed, .. } => {
                 *seed = seed
@@ -19684,11 +22861,43 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         sig: &str,
         pc: usize,
     ) -> Result<Outcome, VmError> {
+        if name == "current" {
+            // ThreadLocalRandom.current(): one seeded instance (per VM),
+            // not a fresh, identically seeded one per call.
+            const TLR: &str = "Ljava/util/concurrent/ThreadLocalRandom;";
+            let key = (TLR.to_string(), "a2:instance".to_string(), TLR.to_string());
+            if let Some(h) = self.statics.get(&key).copied().filter(|h| *h != 0) {
+                return Ok(Outcome::ReturnObject(h));
+            }
+            let h = self.alloc_object(TLR)?;
+            self.native_random_init(&[h], "()V", pc)?;
+            self.statics.insert(key, h);
+            return Ok(Outcome::ReturnObject(h));
+        }
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
         }
         match name {
+            // Bounded variants (Java 17 RandomGenerator / ThreadLocalRandom).
+            "nextInt" if sig == "(II)I" => {
+                let (lo, hi) = (args.get(1).copied().unwrap_or(0) as i32, args.get(2).copied().unwrap_or(0) as i32);
+                if lo >= hi {
+                    return Err(VmError::IllegalArgument(String::new()));
+                }
+                let span = (hi as i64 - lo as i64) as u64;
+                let r = ((self.rnd_next(receiver, 32, pc)? as u32 as u64) << 32 | self.rnd_next(receiver, 32, pc)? as u32 as u64) % span;
+                Ok(Outcome::ReturnInt((lo as i64 + r as i64) as i32))
+            }
+            "nextLong" if sig == "(J)J" || sig == "(JJ)J" => {
+                let (lo, hi) = if sig == "(J)J" { (0i64, wide_arg(args, 1)) } else { (wide_arg(args, 1), wide_arg(args, 3)) };
+                if lo >= hi {
+                    return Err(VmError::IllegalArgument(String::new()));
+                }
+                let span = hi.wrapping_sub(lo) as u64;
+                let r = ((self.rnd_next(receiver, 32, pc)? as u32 as u64) << 32 | self.rnd_next(receiver, 32, pc)? as u32 as u64) % span;
+                Ok(Outcome::ReturnWide(lo.wrapping_add(r as i64)))
+            }
             "setSeed" => {
                 self.rnd_set_seed(receiver, wide_arg(args, 1), pc)?;
                 Ok(Outcome::ReturnVoid)
@@ -19794,16 +23003,10 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             "nextBytes" => {
                 let arr = args.get(1).copied().unwrap_or(0);
                 let len = self.array_len_checked(arr, pc)?;
-                let mut i = 0usize;
-                while i < len {
-                    let v = self.next_rng_u64().to_be_bytes();
-                    for b in v {
-                        if i >= len {
-                            break;
-                        }
-                        self.array_set(arr, i as i32, b as u64, pc)?;
-                        i += 1;
-                    }
+                // De aquí salen claves: azar del sistema, nunca el
+                // generador rápido de Math.random.
+                for (i, b) in crate::crypto::os_random(len).into_iter().enumerate() {
+                    self.array_set(arr, i as i32, b as u64, pc)?;
                 }
                 Ok(Outcome::ReturnVoid)
             }
@@ -19814,6 +23017,692 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 Ok(Outcome::ReturnObject(h))
             }
             _ => Err(VmError::NoSuchMethod(format!("SecureRandom.{name}"))),
+        }
+    }
+
+    pub(super) fn native_access_controller_fn(
+        &mut self,
+        args: &[u32],
+        name: &str,
+        _pc: usize,
+    ) -> Result<Outcome, VmError> {
+        // No security manager in the port: privileged actions simply
+        // run, as they do on Android (AccessController is a no-op
+        // there too, but BouncyCastle calls it during TLS setup).
+        match name {
+            "doPrivileged" => {
+                let action = args.first().copied().unwrap_or(0);
+                if action == 0 {
+                    return Ok(Outcome::ReturnObject(0));
+                }
+                self.call_instance(action, "run", "()Ljava/lang/Object;", &[action])
+            }
+            "getContext" => {
+                let h = self.alloc_object("Ljava/security/AccessControlContext;")?;
+                Ok(Outcome::ReturnObject(h))
+            }
+            "checkPermission" => Ok(Outcome::ReturnVoid),
+            _ => Err(VmError::NoSuchMethod(format!("AccessController.{name}"))),
+        }
+    }
+
+    pub(crate) fn alloc_bigint(&mut self, value: crate::bigint::BigInt) -> Result<u32, VmError> {
+        let h = self.alloc_object("Ljava/math/BigInteger;")?;
+        if let Some(obj) = self.heap.get_mut(h.wrapping_sub(1) as usize) {
+            obj.kind = ObjectKind::RustBigInteger(value);
+        }
+        Ok(h)
+    }
+
+    pub(crate) fn bigint_of(&self, handle: u32) -> crate::bigint::BigInt {
+        match self.object(handle).map(|o| &o.kind) {
+            Some(ObjectKind::RustBigInteger(v)) => v.clone(),
+            _ => crate::bigint::BigInt::zero(),
+        }
+    }
+
+    fn bigint_random(&mut self, num_bits: usize) -> crate::bigint::BigInt {
+        if num_bits == 0 {
+            return crate::bigint::BigInt::zero();
+        }
+        let words = num_bits.div_ceil(32);
+        let mut mag = Vec::with_capacity(words);
+        for _ in 0..words {
+            mag.push(self.next_rng_u64() as u32);
+        }
+        let excess = words * 32 - num_bits;
+        if excess > 0 {
+            mag[words - 1] &= u32::MAX >> excess;
+        }
+        crate::bigint::BigInt { sign: 1, mag }
+            .add(&crate::bigint::BigInt::zero())
+    }
+
+    fn bigint_probable_prime(&mut self, bit_length: usize) -> crate::bigint::BigInt {
+        loop {
+            let mut cand = self.bigint_random(bit_length);
+            // Exactly bit_length bits and odd.
+            cand = cand.set_bit(bit_length - 1).set_bit(0);
+            loop {
+                if cand.bit_length() > bit_length {
+                    break;
+                }
+                if cand.is_probable_prime(50) {
+                    return cand;
+                }
+                cand = cand.add(&crate::bigint::BigInt::from_i64(2));
+            }
+        }
+    }
+
+    pub(super) fn native_big_integer_fn(
+        &mut self,
+        args: &[u32],
+        name: &str,
+        sig: &str,
+        pc: usize,
+    ) -> Result<Outcome, VmError> {
+        use crate::bigint::BigInt;
+        let receiver = args.first().copied().unwrap_or(0);
+        let ret_big = |vm: &mut Self, v: BigInt| -> Result<Outcome, VmError> {
+            Ok(Outcome::ReturnObject(vm.alloc_bigint(v)?))
+        };
+        match name {
+            "<init>" => {
+                let value = match sig {
+                    "([B)V" => {
+                        let arr = args.get(1).copied().unwrap_or(0);
+                        BigInt::from_bytes_be(&self.read_byte_array(arr))
+                    }
+                    "(I[B)V" => {
+                        let sign = args.get(1).copied().unwrap_or(0) as i32;
+                        let arr = args.get(2).copied().unwrap_or(0);
+                        BigInt::from_sign_mag_bytes(sign, &self.read_byte_array(arr))
+                    }
+                    "(Ljava/lang/String;)V" => {
+                        let s = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+                        BigInt::parse(&s, 10)
+                            .ok_or_else(|| VmError::NumberFormat(s.clone()))?
+                    }
+                    "(Ljava/lang/String;I)V" => {
+                        let s = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+                        let radix = args.get(2).copied().unwrap_or(10);
+                        BigInt::parse(&s, radix)
+                            .ok_or_else(|| VmError::NumberFormat(s.clone()))?
+                    }
+                    "(ILjava/util/Random;)V" => {
+                        let bits = args.get(1).copied().unwrap_or(0) as i32;
+                        if bits < 0 {
+                            return Err(VmError::IllegalArgument("numBits must be non-negative".into()));
+                        }
+                        self.bigint_random(bits as usize)
+                    }
+                    "(IILjava/util/Random;)V" => {
+                        let bits = args.get(1).copied().unwrap_or(0) as i32;
+                        if bits < 2 {
+                            return Err(VmError::IllegalArgument("bitLength < 2".into()));
+                        }
+                        self.bigint_probable_prime(bits as usize)
+                    }
+                    _ => return Err(VmError::NoSuchMethod(format!("BigInteger.<init>{sig}"))),
+                };
+                if let Some(obj) = self.heap.get_mut(receiver.wrapping_sub(1) as usize) {
+                    obj.kind = ObjectKind::RustBigInteger(value);
+                }
+                Ok(Outcome::ReturnVoid)
+            }
+            "valueOf" => {
+                let v = ((args.get(1).copied().unwrap_or(0) as u64) << 32)
+                    | args.first().copied().unwrap_or(0) as u64;
+                ret_big(self, BigInt::from_i64(v as i64))
+            }
+            "probablePrime" => {
+                let bits = args.first().copied().unwrap_or(0) as i32;
+                if bits < 2 {
+                    return Err(VmError::IllegalArgument("bitLength < 2".into()));
+                }
+                let p = self.bigint_probable_prime(bits as usize);
+                ret_big(self, p)
+            }
+            _ => {
+                let this = self.bigint_of(receiver);
+                let other = self.bigint_of(args.get(1).copied().unwrap_or(0));
+                match name {
+                    "add" => ret_big(self, this.add(&other)),
+                    "subtract" => ret_big(self, this.sub(&other)),
+                    "multiply" => ret_big(self, this.mul(&other)),
+                    "divide" => match this.divmod(&other) {
+                        Some((q, _)) => ret_big(self, q),
+                        None => Err(VmError::Arithmetic("BigInteger divide by zero")),
+                    },
+                    "remainder" => match this.divmod(&other) {
+                        Some((_, r)) => ret_big(self, r),
+                        None => Err(VmError::Arithmetic("BigInteger divide by zero")),
+                    },
+                    "divideAndRemainder" => match this.divmod(&other) {
+                        Some((q, r)) => {
+                            let qh = self.alloc_bigint(q)?;
+                            let rh = self.alloc_bigint(r)?;
+                            let arr = self.alloc_array("[Ljava/math/BigInteger;", 2)?;
+                            self.array_set_at(arr, 0, qh as u64)?;
+                            self.array_set_at(arr, 1, rh as u64)?;
+                            Ok(Outcome::ReturnObject(arr))
+                        }
+                        None => Err(VmError::Arithmetic("BigInteger divide by zero")),
+                    },
+                    "mod" => match this.modulo(&other) {
+                        Some(v) => ret_big(self, v),
+                        None => Err(VmError::Arithmetic("BigInteger: modulus not positive")),
+                    },
+                    "modPow" => {
+                        let m = self.bigint_of(args.get(2).copied().unwrap_or(0));
+                        match this.mod_pow(&other, &m) {
+                            Some(v) => ret_big(self, v),
+                            None => Err(VmError::Arithmetic("BigInteger: modulus not positive")),
+                        }
+                    }
+                    "modInverse" => match this.mod_inverse(&other) {
+                        Some(v) => ret_big(self, v),
+                        None => Err(VmError::Arithmetic("BigInteger not invertible")),
+                    },
+                    "gcd" => ret_big(self, this.gcd(&other)),
+                    "pow" => {
+                        let e = args.get(1).copied().unwrap_or(0) as i32;
+                        if e < 0 {
+                            return Err(VmError::Arithmetic("Negative exponent"));
+                        }
+                        ret_big(self, this.pow(e as u32))
+                    }
+                    "abs" => ret_big(self, this.abs()),
+                    "negate" => ret_big(self, this.neg()),
+                    "signum" => Ok(Outcome::ReturnInt(this.sign as i32)),
+                    "compareTo" => Ok(Outcome::ReturnInt(match this.cmp(&other) {
+                        std::cmp::Ordering::Less => -1,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    })),
+                    "equals" => Ok(Outcome::ReturnInt(
+                        if this == other && receiver != 0 { 1 } else { 0 },
+                    )),
+                    "hashCode" => Ok(Outcome::ReturnInt(this.java_hash_code())),
+                    "min" => ret_big(self, if this.cmp(&other) == std::cmp::Ordering::Greater { other } else { this }),
+                    "max" => ret_big(self, if this.cmp(&other) == std::cmp::Ordering::Less { other } else { this }),
+                    "and" => ret_big(self, this.and(&other)),
+                    "or" => ret_big(self, this.or(&other)),
+                    "xor" => ret_big(self, this.xor(&other)),
+                    "not" => ret_big(self, this.not()),
+                    "shiftLeft" => ret_big(self, this.shift_left(args.get(1).copied().unwrap_or(0) as i32)),
+                    "shiftRight" => ret_big(self, this.shift_right(args.get(1).copied().unwrap_or(0) as i32)),
+                    "testBit" => {
+                        let n = args.get(1).copied().unwrap_or(0) as i32;
+                        if n < 0 {
+                            return Err(VmError::Arithmetic("Negative bit address"));
+                        }
+                        Ok(Outcome::ReturnInt(if this.test_bit(n as usize) { 1 } else { 0 }))
+                    }
+                    "setBit" => {
+                        let n = args.get(1).copied().unwrap_or(0) as i32;
+                        if n < 0 {
+                            return Err(VmError::Arithmetic("Negative bit address"));
+                        }
+                        ret_big(self, this.set_bit(n as usize))
+                    }
+                    "clearBit" => {
+                        let n = args.get(1).copied().unwrap_or(0) as i32;
+                        if n < 0 {
+                            return Err(VmError::Arithmetic("Negative bit address"));
+                        }
+                        ret_big(self, this.clear_bit(n as usize))
+                    }
+                    "flipBit" => {
+                        let n = args.get(1).copied().unwrap_or(0) as i32;
+                        if n < 0 {
+                            return Err(VmError::Arithmetic("Negative bit address"));
+                        }
+                        ret_big(self, this.flip_bit(n as usize))
+                    }
+                    "bitLength" => Ok(Outcome::ReturnInt(this.bit_length() as i32)),
+                    "bitCount" => Ok(Outcome::ReturnInt(this.bit_count() as i32)),
+                    "getLowestSetBit" => Ok(Outcome::ReturnInt(this.lowest_set_bit())),
+                    "isProbablePrime" => {
+                        let c = args.get(1).copied().unwrap_or(0) as i32;
+                        Ok(Outcome::ReturnInt(if this.is_probable_prime(c) { 1 } else { 0 }))
+                    }
+                    "intValue" => Ok(Outcome::ReturnInt(this.int_value())),
+                    "longValue" => Ok(Outcome::ReturnWide(this.low_bits(64) as i64)),
+                    "byteValue" => Ok(Outcome::ReturnInt(this.low_bits(8) as u8 as i8 as i32)),
+                    "shortValue" => Ok(Outcome::ReturnInt(this.low_bits(16) as u16 as i16 as i32)),
+                    "floatValue" => Ok(Outcome::ReturnInt((this.double_value() as f32).to_bits() as i32)),
+                    "doubleValue" => Ok(Outcome::ReturnWide(this.double_value().to_bits() as i64)),
+                    "toByteArray" => {
+                        let bytes = this.to_bytes_be();
+                        let arr = self.alloc_array("[B", bytes.len())?;
+                        self.write_byte_array(arr, 0, &bytes);
+                        Ok(Outcome::ReturnObject(arr))
+                    }
+                    "toString" => {
+                        let radix = if sig == "(I)Ljava/lang/String;" {
+                            args.get(1).copied().unwrap_or(10)
+                        } else {
+                            10
+                        };
+                        let h = self.alloc_string(&this.to_string_radix(radix));
+                        Ok(Outcome::ReturnObject(h))
+                    }
+                    _ => Err(VmError::NoSuchMethod(format!("BigInteger.{name}{sig}"))),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn alloc_certificate(&mut self, cert: crate::x509::X509Cert) -> Result<u32, VmError> {
+        let h = self.alloc_object("Ljava/security/cert/X509Certificate;")?;
+        if let Some(obj) = self.heap.get_mut(h.wrapping_sub(1) as usize) {
+            obj.kind = ObjectKind::RustCertificate(Box::new(cert));
+        }
+        Ok(h)
+    }
+
+    pub(crate) fn certificate_of(&self, handle: u32) -> Option<crate::x509::X509Cert> {
+        match self.object(handle).map(|o| &o.kind) {
+            Some(ObjectKind::RustCertificate(c)) => Some((**c).clone()),
+            _ => None,
+        }
+    }
+
+    fn alloc_public_key(&mut self, key: crate::x509::PublicKeyData) -> Result<u32, VmError> {
+        let h = self.alloc_object("Ljava/security/PublicKey;")?;
+        if let Some(obj) = self.heap.get_mut(h.wrapping_sub(1) as usize) {
+            obj.kind = ObjectKind::RustPublicKey(key);
+        }
+        Ok(h)
+    }
+
+    fn public_key_of(&self, handle: u32) -> Option<crate::x509::PublicKeyData> {
+        match self.object(handle).map(|o| &o.kind) {
+            Some(ObjectKind::RustPublicKey(k)) => Some(k.clone()),
+            _ => None,
+        }
+    }
+
+    fn alloc_x500(&mut self, der: Vec<u8>, name: String) -> Result<u32, VmError> {
+        let h = self.alloc_object("Ljavax/security/auth/x500/X500Principal;")?;
+        if let Some(obj) = self.heap.get_mut(h.wrapping_sub(1) as usize) {
+            obj.kind = ObjectKind::RustX500Principal { der, name };
+        }
+        Ok(h)
+    }
+
+    pub(crate) fn read_stream_bytes(&mut self, stream: u32, pc: usize) -> Result<Vec<u8>, VmError> {
+        let mut out = Vec::new();
+        loop {
+            match self.call_instance(stream, "read", "()I", &[stream])? {
+                Outcome::ReturnInt(-1) => break,
+                Outcome::ReturnInt(v) => out.push(v as u8),
+                _ => break,
+            }
+            if out.len() > 16 * 1024 * 1024 {
+                return Err(VmError::Io("stream demasiado grande".into()));
+            }
+            let _ = pc;
+        }
+        Ok(out)
+    }
+
+    fn byte_array_outcome(&mut self, bytes: &[u8]) -> Result<Outcome, VmError> {
+        let arr = self.alloc_array("[B", bytes.len())?;
+        self.write_byte_array(arr, 0, &bytes);
+        Ok(Outcome::ReturnObject(arr))
+    }
+
+    fn string_list_outcome(&mut self, items: &[u32]) -> Result<Outcome, VmError> {
+        let list = self.alloc_object("Ljava/util/ArrayList;")?;
+        self.call_instance(list, "<init>", "()V", &[list])?;
+        for &item in items {
+            self.call_instance(list, "add", "(Ljava/lang/Object;)Z", &[list, item])?;
+        }
+        Ok(Outcome::ReturnObject(list))
+    }
+
+    pub(super) fn native_certificate_fn(
+        &mut self,
+        args: &[u32],
+        name: &str,
+        sig: &str,
+        pc: usize,
+    ) -> Result<Outcome, VmError> {
+        let receiver = args.first().copied().unwrap_or(0);
+        match name {
+            // CertificateFactory.getInstance(type[, provider])
+            "getInstance" => {
+                let h = self.alloc_object("Ljava/security/cert/CertificateFactory;")?;
+                Ok(Outcome::ReturnObject(h))
+            }
+            "generateCertificate" => {
+                let stream = args.get(1).copied().unwrap_or(0);
+                let raw = self.read_stream_bytes(stream, pc)?;
+                let der = crate::x509::decode_pem_or_der(&raw);
+                match crate::x509::parse_certificate(&der) {
+                    Some(cert) => {
+                        Ok(Outcome::ReturnObject(self.alloc_certificate(cert)?))
+                    }
+                    None => Err(VmError::Runtime(
+                        "CertificateException: no se pudo parsear el certificado".into(),
+                    )),
+                }
+            }
+            "generateCertificates" => {
+                let stream = args.get(1).copied().unwrap_or(0);
+                let raw = self.read_stream_bytes(stream, pc)?;
+                let mut certs = Vec::new();
+                let mut rest = crate::x509::decode_pem_or_der(&raw);
+                while let Some(cert) = crate::x509::parse_certificate(&rest) {
+                    let used = cert.der.len();
+                    certs.push(self.alloc_certificate(cert)?);
+                    if used >= rest.len() {
+                        break;
+                    }
+                    rest = rest[used..].to_vec();
+                }
+                self.string_list_outcome(&certs)
+            }
+            "generateCertPath" => {
+                // CertPath wrapping the given list; store it in a field.
+                let h = self.alloc_object("Ljava/security/cert/CertPath;")?;
+                self.set_obj_field(
+                    h,
+                    "Ljava/security/cert/CertPath;",
+                    "certificates",
+                    "Ljava/util/List;",
+                    args.get(1).copied().unwrap_or(0),
+                );
+                Ok(Outcome::ReturnObject(h))
+            }
+            "getCertificates" => {
+                let list = self.obj_field(
+                    receiver,
+                    "Ljava/security/cert/CertPath;",
+                    "certificates",
+                    "Ljava/util/List;",
+                );
+                Ok(Outcome::ReturnObject(list))
+            }
+            "getType" => {
+                let h = self.alloc_string("X.509");
+                Ok(Outcome::ReturnObject(h))
+            }
+            _ => {
+                if let Some(key) = self.public_key_of(receiver) {
+                    return self.native_public_key_fn(&key, name, sig);
+                }
+                if let Some((der, pname)) = match self.object(receiver).map(|o| &o.kind) {
+                    Some(ObjectKind::RustX500Principal { der, name }) => {
+                        Some((der.clone(), name.clone()))
+                    }
+                    _ => None,
+                } {
+                    return match name {
+                        "getName" | "toString" => {
+                            let h = self.alloc_string(&pname);
+                            Ok(Outcome::ReturnObject(h))
+                        }
+                        "getEncoded" => self.byte_array_outcome(&der),
+                        "equals" => {
+                            let other = args.get(1).copied().unwrap_or(0);
+                            let eq = match self.object(other).map(|o| &o.kind) {
+                                Some(ObjectKind::RustX500Principal { der: d2, .. }) => *d2 == der,
+                                _ => false,
+                            };
+                            Ok(Outcome::ReturnInt(if eq { 1 } else { 0 }))
+                        }
+                        "hashCode" => {
+                            let mut h = 0i32;
+                            for b in &der {
+                                h = h.wrapping_mul(31).wrapping_add(*b as i32);
+                            }
+                            Ok(Outcome::ReturnInt(h))
+                        }
+                        _ => Err(VmError::NoSuchMethod(format!("X500Principal.{name}{sig}"))),
+                    };
+                }
+                let Some(cert) = self.certificate_of(receiver) else {
+                    // Constructors of factory/cert/principal classes.
+                    if name == "<init>" {
+                        return Ok(Outcome::ReturnVoid);
+                    }
+                    return Err(VmError::NoSuchMethod(format!("Certificate.{name}{sig}")));
+                };
+                match name {
+                    "<init>" => Ok(Outcome::ReturnVoid),
+                    "getEncoded" => self.byte_array_outcome(&cert.der),
+                    "getTBSCertificate" => self.byte_array_outcome(&cert.tbs_der),
+                    "getSignature" => self.byte_array_outcome(&cert.signature),
+                    "getVersion" => Ok(Outcome::ReturnInt(cert.version)),
+                    "getSerialNumber" => {
+                        Ok(Outcome::ReturnObject(self.alloc_bigint(cert.serial.clone())?))
+                    }
+                    "getSigAlgName" => {
+                        let h = self.alloc_string(crate::x509::sig_alg_name(&cert.sig_alg_oid));
+                        Ok(Outcome::ReturnObject(h))
+                    }
+                    "getSigAlgOID" => {
+                        let h = self.alloc_string(&cert.sig_alg_oid);
+                        Ok(Outcome::ReturnObject(h))
+                    }
+                    "getIssuerDN" | "getIssuerX500Principal" => Ok(Outcome::ReturnObject(
+                        self.alloc_x500(cert.issuer_der.clone(), cert.issuer_name.clone())?,
+                    )),
+                    "getSubjectDN" | "getSubjectX500Principal" => Ok(Outcome::ReturnObject(
+                        self.alloc_x500(cert.subject_der.clone(), cert.subject_name.clone())?,
+                    )),
+                    "getNotBefore" | "getNotAfter" => {
+                        let ms = if name == "getNotBefore" {
+                            cert.not_before_ms
+                        } else {
+                            cert.not_after_ms
+                        };
+                        let h = self.alloc_object("Ljava/util/Date;")?;
+                        if let Some(obj) = self.heap.get_mut(h.wrapping_sub(1) as usize) {
+                            obj.kind = ObjectKind::RustDate(ms);
+                        }
+                        Ok(Outcome::ReturnObject(h))
+                    }
+                    "checkValidity" => {
+                        let now = if sig == "(Ljava/util/Date;)V" {
+                            match self.object(args.get(1).copied().unwrap_or(0)).map(|o| &o.kind) {
+                                Some(ObjectKind::RustDate(ms)) => *ms,
+                                _ => crate::now_millis(),
+                            }
+                        } else {
+                            crate::now_millis()
+                        };
+                        if now < cert.not_before_ms {
+                            Err(VmError::Throw("Ljava/security/cert/CertificateNotYetValidException;".into(), "Certificate not yet valid".into()))
+                        } else if now > cert.not_after_ms {
+                            Err(VmError::Throw("Ljava/security/cert/CertificateExpiredException;".into(), "Certificate expired".into()))
+                        } else {
+                            Ok(Outcome::ReturnVoid)
+                        }
+                    }
+                    "getPublicKey" => {
+                        Ok(Outcome::ReturnObject(self.alloc_public_key(cert.public_key.clone())?))
+                    }
+                    "verify" => {
+                        let key_handle = args.get(1).copied().unwrap_or(0);
+                        let Some(key) = self.public_key_of(key_handle) else {
+                            return Err(VmError::Runtime(
+                                "InvalidKeyException: clave no reconocida".into(),
+                            ));
+                        };
+                        if crate::x509::verify_signature(&cert, &key) {
+                            Ok(Outcome::ReturnVoid)
+                        } else {
+                            Err(VmError::Runtime(
+                                "SignatureException: firma del certificado no valida".into(),
+                            ))
+                        }
+                    }
+                    "getBasicConstraints" => {
+                        Ok(Outcome::ReturnInt(cert.basic_constraints_ca.unwrap_or(-1)))
+                    }
+                    "getExtendedKeyUsage" => match cert.extended_key_usage() {
+                        Some(uses) => {
+                            let items: Vec<u32> = uses.iter().map(|u| self.alloc_string(u)).collect();
+                            self.string_list_outcome(&items)
+                        }
+                        None => Ok(Outcome::ReturnObject(0)),
+                    },
+                    "getKeyUsage" => match &cert.key_usage {
+                        Some(usage) => {
+                            let arr = self.alloc_array("[Z", usage.len())?;
+                            for (i, &u) in usage.iter().enumerate() {
+                                self.array_set_at(arr, i, if u { 1 } else { 0 })?;
+                            }
+                            Ok(Outcome::ReturnObject(arr))
+                        }
+                        None => Ok(Outcome::ReturnObject(0)),
+                    },
+                    "getSubjectAlternativeNames" | "getIssuerAlternativeNames" => {
+                        if cert.san_dns.is_empty() && cert.san_other.is_empty() {
+                            return Ok(Outcome::ReturnObject(0));
+                        }
+                        let mut entries = Vec::new();
+                        for dns in &cert.san_dns {
+                            let type_h = self.box_int(2)?;
+                            let value_h = self.alloc_string(dns);
+                            let entry = self.string_list_outcome(&[type_h, value_h])?;
+                            if let Outcome::ReturnObject(h) = entry {
+                                entries.push(h);
+                            }
+                        }
+                        for (ty, value) in &cert.san_other {
+                            let type_h = self.box_int(*ty)?;
+                            let value_h = self.alloc_string(value);
+                            let entry = self.string_list_outcome(&[type_h, value_h])?;
+                            if let Outcome::ReturnObject(h) = entry {
+                                entries.push(h);
+                            }
+                        }
+                        self.string_list_outcome(&entries)
+                    }
+                    "getExtensionValue" => {
+                        let oid = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+                        match cert.extensions.iter().find(|(o, _, _)| *o == oid) {
+                            Some((_, _, value)) => {
+                                // Java returns the OCTET STRING encoding
+                                // wrapping the extension value.
+                                let mut wrapped = vec![0x04u8];
+                                if value.len() < 128 {
+                                    wrapped.push(value.len() as u8);
+                                } else if value.len() < 256 {
+                                    wrapped.push(0x81);
+                                    wrapped.push(value.len() as u8);
+                                } else {
+                                    wrapped.push(0x82);
+                                    wrapped.push((value.len() >> 8) as u8);
+                                    wrapped.push(value.len() as u8);
+                                }
+                                wrapped.extend_from_slice(value);
+                                self.byte_array_outcome(&wrapped)
+                            }
+                            None => Ok(Outcome::ReturnObject(0)),
+                        }
+                    }
+                    "getCriticalExtensionOIDs" | "getNonCriticalExtensionOIDs" => {
+                        let want_critical = name == "getCriticalExtensionOIDs";
+                        let oids: Vec<u32> = cert
+                            .extensions
+                            .iter()
+                            .filter(|(_, c, _)| *c == want_critical)
+                            .map(|(o, _, _)| self.alloc_string(o))
+                            .collect();
+                        if oids.is_empty() {
+                            return Ok(Outcome::ReturnObject(0));
+                        }
+                        // HashSet with the OID strings.
+                        let set = self.alloc_object("Ljava/util/HashSet;")?;
+                        self.call_instance(set, "<init>", "()V", &[set])?;
+                        for oid in oids {
+                            self.call_instance(set, "add", "(Ljava/lang/Object;)Z", &[set, oid])?;
+                        }
+                        Ok(Outcome::ReturnObject(set))
+                    }
+                    "hasUnsupportedCriticalExtension" => Ok(Outcome::ReturnInt(0)),
+                    "getIssuerUniqueID" | "getSubjectUniqueID" => Ok(Outcome::ReturnObject(0)),
+                    "equals" => {
+                        let other = args.get(1).copied().unwrap_or(0);
+                        let eq = self
+                            .certificate_of(other)
+                            .map(|c| c.der == cert.der)
+                            .unwrap_or(false);
+                        Ok(Outcome::ReturnInt(if eq { 1 } else { 0 }))
+                    }
+                    "hashCode" => {
+                        let mut h = 0i32;
+                        for b in &cert.der {
+                            h = h.wrapping_mul(31).wrapping_add(*b as i32);
+                        }
+                        Ok(Outcome::ReturnInt(h))
+                    }
+                    "toString" => {
+                        let text = format!(
+                            "X509Certificate: subject={} issuer={} serial={}",
+                            cert.subject_name,
+                            cert.issuer_name,
+                            cert.serial.to_string_radix(16)
+                        );
+                        let h = self.alloc_string(&text);
+                        Ok(Outcome::ReturnObject(h))
+                    }
+                    _ => Err(VmError::NoSuchMethod(format!("X509Certificate.{name}{sig}"))),
+                }
+            }
+        }
+    }
+
+    fn box_int(&mut self, v: i32) -> Result<u32, VmError> {
+        let h = self.alloc_object("Ljava/lang/Integer;")?;
+        self.call_instance(h, "<init>", "(I)V", &[h, v as u32])?;
+        Ok(h)
+    }
+
+    fn native_public_key_fn(
+        &mut self,
+        key: &crate::x509::PublicKeyData,
+        name: &str,
+        sig: &str,
+    ) -> Result<Outcome, VmError> {
+        match name {
+            "getAlgorithm" => {
+                let h = self.alloc_string(&key.algorithm);
+                Ok(Outcome::ReturnObject(h))
+            }
+            "getFormat" => {
+                let h = self.alloc_string("X.509");
+                Ok(Outcome::ReturnObject(h))
+            }
+            "getEncoded" => self.byte_array_outcome(&key.spki_der),
+            "getModulus" => match &key.rsa {
+                Some((n, _)) => Ok(Outcome::ReturnObject(self.alloc_bigint(n.clone())?)),
+                None => Err(VmError::NoSuchMethod("PublicKey.getModulus".into())),
+            },
+            "getPublicExponent" => match &key.rsa {
+                Some((_, e)) => Ok(Outcome::ReturnObject(self.alloc_bigint(e.clone())?)),
+                None => Err(VmError::NoSuchMethod("PublicKey.getPublicExponent".into())),
+            },
+            "equals" => Ok(Outcome::ReturnInt(0)),
+            "hashCode" => {
+                let mut h = 0i32;
+                for b in &key.spki_der {
+                    h = h.wrapping_mul(31).wrapping_add(*b as i32);
+                }
+                Ok(Outcome::ReturnInt(h))
+            }
+            "toString" => {
+                let h = self.alloc_string(&format!("{} public key", key.algorithm));
+                Ok(Outcome::ReturnObject(h))
+            }
+            _ => Err(VmError::NoSuchMethod(format!("PublicKey.{name}{sig}"))),
         }
     }
 
@@ -19841,7 +23730,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn alloc_uuid(&mut self, msb: u64, lsb: u64) -> u32 {
         self.push_object(Object {
             class: "Ljava/util/UUID;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustUuid { msb, lsb },
                     marked: false,
         })
@@ -19862,8 +23751,10 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     pub(super) fn native_uuid_fn(&mut self, args: &[u32], name: &str, pc: usize) -> Result<Outcome, VmError> {
         match name {
             "randomUUID" => {
-                let msb = (self.next_rng_u64() & !(0xFu64 << 12)) | (4u64 << 12);
-                let lsb = (self.next_rng_u64() & !(0x3u64 << 62)) | (0x2u64 << 62);
+                let r = crate::crypto::os_random(16);
+                let word = |i: usize| u64::from_be_bytes(r[i..i + 8].try_into().unwrap());
+                let msb = (word(0) & !(0xFu64 << 12)) | (4u64 << 12);
+                let lsb = (word(8) & !(0x3u64 << 62)) | (0x2u64 << 62);
                 Ok(Outcome::ReturnObject(self.alloc_uuid(msb, lsb)))
             }
             "nameUUIDFromBytes" => {
@@ -19991,7 +23882,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v: i32 = s.parse().map_err(|_| VmError::NumberFormat(s.clone()))?;
         let h = self.push_object(Object {
             class: "Ljava/lang/Integer;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedInt(v),
                     marked: false,
         });
@@ -20015,7 +23906,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v: i64 = s.parse().map_err(|_| VmError::NumberFormat(s.clone()))?;
         let h = self.push_object(Object {
             class: "Ljava/lang/Long;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedLong(v),
                     marked: false,
         });
@@ -20028,7 +23919,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
-        match s.parse::<f64>() {
+        match s.trim().parse::<f64>() {
             Ok(v) => Ok(Outcome::ReturnWide(v.to_bits() as i64)),
             Err(_) => Err(VmError::NumberFormat(s)),
         }
@@ -20040,7 +23931,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         pc: usize,
     ) -> Result<Outcome, VmError> {
         let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
-        match s.parse::<f32>() {
+        match s.trim().parse::<f32>() {
             Ok(v) => Ok(Outcome::ReturnInt(v.to_bits() as i32)),
             Err(_) => Err(VmError::NumberFormat(s)),
         }
@@ -20050,7 +23941,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v = args.first().copied().unwrap_or(0) != 0;
         let h = self.push_object(Object {
             class: "Ljava/lang/Boolean;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedBool(v),
                     marked: false,
         });
@@ -20090,7 +23981,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v = f32::from_bits(args.first().copied().unwrap_or(0));
         let h = self.push_object(Object {
             class: "Ljava/lang/Float;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedFloat(v.to_bits()),
                     marked: false,
         });
@@ -20112,7 +24003,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v = wide_double_arg(args, 0);
         let h = self.push_object(Object {
             class: "Ljava/lang/Double;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedDouble(v.to_bits()),
                     marked: false,
         });
@@ -20130,6 +24021,11 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
         match self.object(receiver).map(|o| &o.kind) {
             Some(ObjectKind::BoxedDouble(bits)) => Ok(Outcome::ReturnWide(*bits as i64)),
+            // Number.doubleValue on another box (Long from
+            // NumberFormat.parse, Integer, Float).
+            Some(ObjectKind::BoxedLong(v)) => Ok(Outcome::ReturnWide((*v as f64).to_bits() as i64)),
+            Some(ObjectKind::BoxedInt(v)) => Ok(Outcome::ReturnWide((*v as f64).to_bits() as i64)),
+            Some(ObjectKind::BoxedFloat(b)) => Ok(Outcome::ReturnWide((f32::from_bits(*b) as f64).to_bits() as i64)),
             _ => Err(VmError::NoSuchMethod("doubleValue on non-Double".into())),
         }
     }
@@ -20138,7 +24034,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v = args.first().copied().unwrap_or(0) as i8;
         let h = self.push_object(Object {
             class: "Ljava/lang/Byte;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedByte(v),
             marked: false,
         });
@@ -20176,7 +24072,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if sig.ends_with("Ljava/lang/Byte;") {
             let h = self.push_object(Object {
                 class: "Ljava/lang/Byte;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::BoxedByte(v as i8),
                 marked: false,
             });
@@ -20196,7 +24092,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             .map_err(|_| VmError::NumberFormat(s.clone()))?;
         let h = self.push_object(Object {
             class: "Ljava/lang/Byte;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedByte(v as i8),
             marked: false,
         });
@@ -20211,7 +24107,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
         let h = self.push_object(Object {
             class: "Ljava/lang/Byte;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedByte(v as i8),
             marked: false,
         });
@@ -20222,7 +24118,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let v = args.first().copied().unwrap_or(0) as i16;
         let h = self.push_object(Object {
             class: "Ljava/lang/Short;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedShort(v),
             marked: false,
         });
@@ -20260,7 +24156,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if sig.ends_with("Ljava/lang/Short;") {
             let h = self.push_object(Object {
                 class: "Ljava/lang/Short;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::BoxedShort(v as i16),
                 marked: false,
             });
@@ -20280,7 +24176,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             .map_err(|_| VmError::NumberFormat(s.clone()))?;
         let h = self.push_object(Object {
             class: "Ljava/lang/Short;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedShort(v as i16),
             marked: false,
         });
@@ -20295,7 +24191,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
         let h = self.push_object(Object {
             class: "Ljava/lang/Short;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::BoxedShort(v as i16),
             marked: false,
         });
@@ -20394,10 +24290,10 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 ObjectKind::BoxedLong(s.parse::<i64>().map_err(|_| nfe(&s))?)
             }
             "Ljava/lang/Float;" => ObjectKind::BoxedFloat(
-                s.parse::<f32>().map_err(|_| nfe(&s))?.to_bits(),
+                s.trim().parse::<f32>().map_err(|_| nfe(&s))?.to_bits(),
             ),
             "Ljava/lang/Double;" => ObjectKind::BoxedDouble(
-                s.parse::<f64>().map_err(|_| nfe(&s))?.to_bits(),
+                s.trim().parse::<f64>().map_err(|_| nfe(&s))?.to_bits(),
             ),
             "Ljava/lang/Boolean;" => {
                 ObjectKind::BoxedBool(s.eq_ignore_ascii_case("true"))
@@ -20434,7 +24330,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if sig.ends_with("Ljava/lang/Boolean;") {
             let h = self.push_object(Object {
                 class: "Ljava/lang/Boolean;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::BoxedBool(v),
                 marked: false,
             });
@@ -20511,9 +24407,32 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         Ok(Outcome::ReturnObject(h))
     }
 
+    /// Charset of a String constructor / getBytes argument: a charset
+    /// name (String) or a java.nio.charset.Charset (its mName). None =
+    /// platform default (UTF-8 on Android).
+    fn charset_label(&self, h: u32) -> String {
+        if h == 0 {
+            return "UTF-8".into();
+        }
+        if let Some(s) = self.string_value(h) {
+            return s.to_string();
+        }
+        let n = self.obj_field(h, "Ljava/nio/charset/Charset;", "mName", "Ljava/lang/String;");
+        self.string_value(n).unwrap_or_else(|| self.standard_charset(h)).to_string()
+    }
+
+    /// Nombre de una constante de `StandardCharsets`.
+    pub(crate) fn standard_charset(&self, h: u32) -> &'static str {
+        [("ISO_8859_1", "ISO-8859-1"), ("US_ASCII", "US-ASCII"), ("UTF_16", "UTF-16"), ("UTF_16BE", "UTF-16BE"), ("UTF_16LE", "UTF-16LE")]
+            .into_iter()
+            .find(|(f, _)| self.get_static("Ljava/nio/charset/StandardCharsets;", f, "Ljava/nio/charset/Charset;") == h)
+            .map_or("UTF-8", |(_, n)| n)
+    }
+
     pub(super) fn native_string_get_bytes(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let s = self.receiver_string(args.first().copied().unwrap_or(0), pc)?;
-        let bytes = s.as_bytes().to_vec();
+        let label = self.charset_label(args.get(1).copied().unwrap_or(0));
+        let bytes = charset_encode(&s, &label);
         let arr = self.alloc_array("[B", bytes.len())?;
         for (i, b) in bytes.iter().enumerate() {
             self.array_set(arr, i as i32, *b as u64, pc)?;
@@ -20521,14 +24440,39 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         Ok(Outcome::ReturnObject(arr))
     }
 
+    /// `String(byte[] ascii, int hibyte, int offset, int count)`.
+    pub(super) fn native_string_init_hibyte(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+        let a = |i: usize| args.get(i).copied().unwrap_or(0);
+        let len = self.array_len_checked(a(1), pc)?;
+        let (offset, count) = (a(3) as i32, a(4) as i32);
+        if offset < 0 || count < 0 || offset as usize + count as usize > len {
+            return Err(VmError::ArrayIndexOutOfBounds { index: offset, len, pc });
+        }
+        let mut units = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            units.push((a(2) as u16) << 8 | self.array_get(a(1), offset + i, pc)? as u8 as u16);
+        }
+        let text = String::from_utf16_lossy(&units);
+        let obj = self.heap.get_mut(a(0).wrapping_sub(1) as usize).ok_or(VmError::BadHandle { handle: a(0), pc })?;
+        obj.kind = ObjectKind::RustString(text.into());
+        Ok(Outcome::ReturnVoid)
+    }
+
     pub(super) fn native_string_init_bytes(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let buf = args.get(1).copied().unwrap_or(0);
         let len = self.array_len_checked(buf, pc)?;
+        // ([B) / ([BLcs;) / ([BII) / ([BIILcs;): the charset (name or
+        // Charset) is the last argument when the count is odd.
         let (offset, count) = if args.len() >= 4 {
             (args[2] as i32, args[3] as i32)
         } else {
             (0, len as i32)
+        };
+        let charset = match args.len() {
+            3 => Some(args[2]),
+            5 => Some(args[4]),
+            _ => None,
         };
         if offset < 0 || count < 0 || offset as usize + count as usize > len {
             return Err(VmError::ArrayIndexOutOfBounds {
@@ -20541,7 +24485,8 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         for i in 0..count {
             bytes.push(self.array_get(buf, offset + i, pc)? as u8);
         }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let label = self.charset_label(charset.unwrap_or(0));
+        let text = charset_decode(&bytes, &label);
         let obj = self
             .heap
             .get_mut(receiver.wrapping_sub(1) as usize)
@@ -20750,6 +24695,21 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if other == 0 {
             return Err(VmError::NullPointer { pc });
         }
+        // Large String source (a JSON reader appending a token): slice
+        // through the char index instead of copying the whole text.
+        if let Some(k) = self.str_index_of(other) {
+            let nchars = self.str_index[k].nchars;
+            if start < 0 || end < start || end as usize > nchars {
+                return Err(VmError::ArrayIndexOutOfBounds { index: start, len: nchars, pc });
+            }
+            let sub = {
+                let e = &self.str_index[k];
+                let text = self.string_value(other).unwrap_or("");
+                text[e.byte_of(text, start as usize)..e.byte_of(text, end as usize)].to_string()
+            };
+            self.sb_push(receiver, &sub, pc)?;
+            return Ok(Outcome::ReturnObject(receiver));
+        }
         let src = self.charseq_string(other, pc)?;
         let chars: Vec<char> = src.chars().collect();
         if start < 0 || end < start || end as usize > chars.len() {
@@ -20815,7 +24775,13 @@ fn format_unsigned(u: u64, radix: i32) -> String {
 
     fn array_elems_snapshot(&self, handle: u32, pc: usize) -> Result<Vec<u64>, VmError> {
         match self.object(handle).map(|o| &o.kind) {
-            Some(ObjectKind::Array { elems, .. }) => Ok(elems.clone()),
+            // Bytes and shorts written by the host keep 0..255, those
+            // written by aput-byte are sign extended: same value in Java.
+            Some(ObjectKind::Array { elems, elem_type }) => Ok(match elem_type.as_str() {
+                "B" => elems.iter().map(|v| v as i8 as i32 as u32 as u64).collect(),
+                "S" => elems.iter().map(|v| v as i16 as i32 as u32 as u64).collect(),
+                _ => elems.iter().collect(),
+            }),
             _ => Err(VmError::BadHandle { handle, pc }),
         }
     }
@@ -20832,218 +24798,108 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             .ok_or(VmError::BadHandle { handle, pc })?;
         match &mut obj.kind {
             ObjectKind::Array { elems: slot, .. } => {
-                *slot = elems;
+                slot.replace(&elems);
                 Ok(())
             }
             _ => Err(VmError::BadHandle { handle, pc }),
         }
     }
 
-    pub(super) fn native_arrays_sort(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
+    /// Orden Java de un primitivo guardado en un array, como entero:
+    /// en coma flotante NaN es el mayor y -0.0 < 0.0.
+    fn java_order_key(ty: &str, bits: u64) -> i128 {
+        let float = |x: f64| -> i128 {
+            let b = x.to_bits();
+            (if x.is_nan() { u64::MAX } else if b >> 63 == 1 { !b } else { b | 1 << 63 }) as i128
+        };
+        match ty {
+            "B" => bits as u8 as i8 as i128,
+            "S" => bits as u16 as i16 as i128,
+            "C" => bits as u16 as i128,
+            "J" => bits as i64 as i128,
+            "F" => float(f32::from_bits(bits as u32) as f64),
+            "D" => float(f64::from_bits(bits)),
+            _ => bits as i32 as i128,
+        }
+    }
+
+    /// `comparator.compare(a, b)`, o `a.compareTo(b)` sin comparador.
+    fn java_compare(&mut self, comparator: u32, a: u32, b: u32) -> Result<i32, VmError> {
+        let r = if comparator != 0 {
+            self.call_instance(comparator, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", &[comparator, a, b])?
+        } else if a == 0 || b == 0 {
+            return Err(VmError::NullPointer { pc: 0 });
+        } else {
+            self.call_instance(a, "compareTo", "(Ljava/lang/Object;)I", &[a, b])?
+        };
+        match r {
+            Outcome::ReturnInt(v) => Ok(v),
+            _ => Err(VmError::NoSuchMethod("compare must return I".into())),
+        }
+    }
+
+    /// Tipo de elemento y tramo `[desde, hasta)` de `sort`/`binarySearch`.
+    /// El tercer valor es el índice del primer argumento tras el tramo.
+    fn arrays_range<'a>(&self, args: &[u32], sig: &'a str, pc: usize) -> Result<(&'a str, usize, usize, usize), VmError> {
         let arr = args.first().copied().unwrap_or(0);
         if arr == 0 {
             return Err(VmError::NullPointer { pc });
         }
-        // Java floating-point order key: NaN greatest, -0.0 < 0.0.
-        let java_key = |x: f64| -> u64 {
-            if x.is_nan() {
-                u64::MAX
-            } else {
-                let b = x.to_bits();
-                if b >> 63 == 1 {
-                    !b
-                } else {
-                    b | (1u64 << 63)
-                }
-            }
-        };
+        let len = self.array_len_checked(arr, pc)?;
+        let body = &sig[2..];
+        let elem = if body.starts_with('L') { &body[..=body.find(';').unwrap_or(0)] } else { &body[..1] };
+        if !body[elem.len()..].starts_with("II") {
+            return Ok((elem, 0, len, 1));
+        }
+        let (from, to) = (args.get(1).copied().unwrap_or(0) as i32, args.get(2).copied().unwrap_or(0) as i32);
+        if from > to {
+            return Err(VmError::IllegalArgument(format!("fromIndex({from}) > toIndex({to})")));
+        }
+        if from < 0 || to as usize > len {
+            return Err(VmError::ArrayIndexOutOfBounds { index: if from < 0 { from } else { to }, len, pc });
+        }
+        Ok((elem, from as usize, to as usize, 3))
+    }
+
+    pub(super) fn native_arrays_sort(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
+        let (elem, from, to, next) = self.arrays_range(args, sig, pc)?;
+        let arr = args[0];
         let mut elems = self.array_elems_snapshot(arr, pc)?;
-        match sig {
-            "([I)V" => elems.sort_by_key(|v| *v as u32 as i32),
-            "([J)V" => elems.sort_by_key(|v| *v as i64),
-            "([B)V" => elems.sort_by_key(|v| *v as u8 as i8),
-            "([S)V" => elems.sort_by_key(|v| *v as u16 as i16),
-            "([C)V" => elems.sort_by_key(|v| *v as u16),
-            "([Z)V" => elems.sort_by_key(|v| *v != 0),
-            "([F)V" => elems.sort_by_key(|v| java_key(f32::from_bits(*v as u32) as f64)),
-            "([D)V" => elems.sort_by_key(|v| java_key(f64::from_bits(*v))),
-            "([Ljava/lang/Object;Ljava/util/Comparator;)V" => {
-                let cmp = args.get(1).copied().unwrap_or(0);
-                if cmp == 0 {
-                    return Err(VmError::NullPointer { pc });
-                }
-                let mut handles: Vec<u32> = elems.iter().map(|v| *v as u32).collect();
-                if handles.contains(&0) {
-                    return Err(VmError::NullPointer { pc });
-                }
-                let mut cmp_err: Option<VmError> = None;
-                handles.sort_by(|a, b| {
-                    if cmp_err.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match self.call_instance(
-                        cmp,
-                        "compare",
-                        "(Ljava/lang/Object;Ljava/lang/Object;)I",
-                        &[cmp, *a, *b],
-                    ) {
-                        Ok(Outcome::ReturnInt(v)) => v.cmp(&0),
-                        Ok(_) => {
-                            cmp_err = Some(VmError::NoSuchMethod(
-                                "Comparator.compare must return I".into(),
-                            ));
-                            std::cmp::Ordering::Equal
-                        }
-                        Err(e) => {
-                            cmp_err = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = cmp_err {
-                    return Err(e);
-                }
-                elems = handles.iter().map(|h| *h as u64).collect();
-            }
-            "([Ljava/lang/Object;)V" => {
-                let mut handles: Vec<u32> = elems.iter().map(|v| *v as u32).collect();
-                if handles.contains(&0) {
-                    return Err(VmError::NullPointer { pc });
-                }
-                let mut cmp_err: Option<VmError> = None;
-                handles.sort_by(|a, b| {
-                    if cmp_err.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match self.call_instance(
-                        *a,
-                        "compareTo",
-                        "(Ljava/lang/Object;)I",
-                        &[*a, *b],
-                    ) {
-                        Ok(Outcome::ReturnInt(v)) => v.cmp(&0),
-                        Ok(_) => {
-                            cmp_err = Some(VmError::NoSuchMethod(
-                                "compareTo must return I".into(),
-                            ));
-                            std::cmp::Ordering::Equal
-                        }
-                        Err(e) => {
-                            cmp_err = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = cmp_err {
-                    return Err(e);
-                }
-                elems = handles.iter().map(|h| *h as u64).collect();
-            }
-            _ => return Err(VmError::NoSuchMethod(format!("Arrays.sort{sig}"))),
+        if elem.len() == 1 {
+            elems[from..to].sort_by_key(|v| Self::java_order_key(elem, *v));
+        } else {
+            let comparator = if sig.contains("Comparator;") { args.get(next).copied().unwrap_or(0) } else { 0 };
+            let sorted = merge_sort(elems[from..to].to_vec(), &mut |a, b| {
+                self.java_compare(comparator, *a as u32, *b as u32).map(|v| v <= 0)
+            })?;
+            elems[from..to].copy_from_slice(&sorted);
         }
         self.array_elems_replace(arr, elems, pc)?;
         Ok(Outcome::ReturnVoid)
     }
 
-    pub(super) fn native_arrays_binary_search(
-        &mut self,
-        args: &[u32],
-        sig: &str,
-        pc: usize,
-    ) -> Result<Outcome, VmError> {
-        let arr = args.first().copied().unwrap_or(0);
-        if arr == 0 {
-            return Err(VmError::NullPointer { pc });
-        }
-        let elems = self.array_elems_snapshot(arr, pc)?;
-        let java_key = |x: f64| -> u64 {
-            if x.is_nan() {
-                u64::MAX
+    pub(super) fn native_arrays_binary_search(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
+        let (elem, from, to, next) = self.arrays_range(args, sig, pc)?;
+        let (arr, object) = (args[0], elem.len() > 1);
+        let word = |i: usize| args.get(i).copied().unwrap_or(0);
+        let key = if matches!(elem, "J" | "D") { wide_arg(args, next) as u64 } else { word(next) as u64 };
+        let comparator = if sig.contains("Comparator;") { word(next + 1) } else { 0 };
+        let (mut lo, mut hi) = (from as i32, to as i32 - 1);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let v = self.array_get(arr, mid, pc)?;
+            let order = if object {
+                self.java_compare(comparator, v as u32, key as u32)?.cmp(&0)
             } else {
-                let b = x.to_bits();
-                if b >> 63 == 1 {
-                    !b
-                } else {
-                    b | (1u64 << 63)
-                }
+                Self::java_order_key(elem, v).cmp(&Self::java_order_key(elem, key))
+            };
+            match order {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid - 1,
+                std::cmp::Ordering::Equal => return Ok(Outcome::ReturnInt(mid)),
             }
-        };
-        let search = |cmp: &dyn Fn(&u64) -> std::cmp::Ordering| -> i32 {
-            let mut lo = 0i32;
-            let mut hi = elems.len() as i32 - 1;
-            while lo <= hi {
-                let mid = ((lo + hi) / 2) as usize;
-                match cmp(&elems[mid]) {
-                    std::cmp::Ordering::Less => lo = mid as i32 + 1,
-                    std::cmp::Ordering::Greater => hi = mid as i32 - 1,
-                    std::cmp::Ordering::Equal => return mid as i32,
-                }
-            }
-            -lo - 1
-        };
-        let idx: i32 = match sig {
-            "([I,I)I" => {
-                let key = args.get(1).copied().unwrap_or(0) as i32;
-                search(&|v| (*v as u32 as i32).cmp(&key))
-            }
-            "([J,J)I" => {
-                let key = wide_arg(args, 1);
-                search(&|v| (*v as i64).cmp(&key))
-            }
-            "([F,F)I" => {
-                let kk = java_key(f32::from_bits(args.get(1).copied().unwrap_or(0)) as f64);
-                search(&|v| java_key(f32::from_bits(*v as u32) as f64).cmp(&kk))
-            }
-            "([D,D)I" => {
-                let kk = java_key(wide_double_arg(args, 1));
-                search(&|v| java_key(f64::from_bits(*v)).cmp(&kk))
-            }
-            "([Ljava/lang/Object;Ljava/lang/Object;)I" => {
-                let key = args.get(1).copied().unwrap_or(0);
-                if key == 0 {
-                    return Err(VmError::NullPointer { pc });
-                }
-                let mut lo = 0i32;
-                let mut hi = elems.len() as i32 - 1;
-                let mut found: Option<i32> = None;
-                while lo <= hi {
-                    let mid = ((lo + hi) / 2) as usize;
-                    let h = elems[mid] as u32;
-                    if h == 0 {
-                        return Err(VmError::NullPointer { pc });
-                    }
-                    let r = self.call_instance(
-                        h,
-                        "compareTo",
-                        "(Ljava/lang/Object;)I",
-                        &[h, key],
-                    )?;
-                    let v = match r {
-                        Outcome::ReturnInt(v) => v,
-                        _ => {
-                            return Err(VmError::NoSuchMethod(
-                                "compareTo must return I".into(),
-                            ))
-                        }
-                    };
-                    if v < 0 {
-                        lo = mid as i32 + 1;
-                    } else if v > 0 {
-                        hi = mid as i32 - 1;
-                    } else {
-                        found = Some(mid as i32);
-                        break;
-                    }
-                }
-                found.unwrap_or(-lo - 1)
-            }
-            _ => {
-                return Err(VmError::NoSuchMethod(format!(
-                    "Arrays.binarySearch{sig}"
-                )))
-            }
-        };
-        Ok(Outcome::ReturnInt(idx))
+        }
+        Ok(Outcome::ReturnInt(-lo - 1))
     }
 
     pub(super) fn native_arrays_equals(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
@@ -21052,8 +24908,9 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if a == 0 && b == 0 {
             return Ok(Outcome::ReturnInt(1));
         }
+        // AOSP: un solo null compara distinto, no lanza.
         if a == 0 || b == 0 {
-            return Err(VmError::NullPointer { pc });
+            return Ok(Outcome::ReturnInt(0));
         }
         let ea = self.array_elems_snapshot(a, pc)?;
         let eb = self.array_elems_snapshot(b, pc)?;
@@ -21063,7 +24920,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let eq = if sig.starts_with("([Ljava/lang/Object;") {
             ea.iter()
                 .zip(&eb)
-                .all(|(x, y)| self.key_equals(*x as u32, *y as u32))
+                .all(|(x, y)| self.key_equals_mut(*x as u32, *y as u32, pc))
         } else {
             ea == eb
         };
@@ -21071,10 +24928,20 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     }
 
     /// `[I`-style array descriptor from a method descriptor (`"([I)[I"` -> `"[I"`).
+    /// Descriptor of the first array parameter: "([II)[I" -> "[I",
+    /// "([Ljava/lang/String;I)..." -> "[Ljava/lang/String;".
     fn sig_array_desc(sig: &str) -> Option<&str> {
         let open = sig.find('[')?;
-        let close = sig[open..].find(')')? + open;
-        Some(&sig[open..close])
+        let b = sig.as_bytes();
+        let mut i = open;
+        while b.get(i) == Some(&b'[') {
+            i += 1;
+        }
+        let end = match b.get(i)? {
+            b'L' => sig[i..].find(';')? + i + 1,
+            _ => i + 1,
+        };
+        Some(&sig[open..end])
     }
 
     pub(super) fn native_arrays_copy_of(
@@ -21091,6 +24958,13 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let elems = self.array_elems_snapshot(src, pc)?;
         let desc = Self::sig_array_desc(sig)
             .ok_or_else(|| VmError::BadArrayDescriptor(sig.into()))?;
+        // Reference arrays keep the source's runtime type (String[] stays
+        // String[]), as Arrays.copyOf(T[], int) does.
+        let src_ty = self.object_class(src).map(str::to_string);
+        let desc: &str = match (&src_ty, desc.starts_with("[L") || desc.starts_with("[[")) {
+            (Some(t), true) if t.starts_with("[L") || t.starts_with("[[") => t.as_str(),
+            _ => desc,
+        };
         let out = self.alloc_array(desc, new_len)?;
         let n = new_len.min(elems.len());
         for (i, v) in elems.iter().take(n).enumerate() {
@@ -21123,6 +24997,13 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let n = (to - from) as usize;
         let desc = Self::sig_array_desc(sig)
             .ok_or_else(|| VmError::BadArrayDescriptor(sig.into()))?;
+        // Reference arrays keep the source's runtime type (String[] stays
+        // String[]), as Arrays.copyOf(T[], int) does.
+        let src_ty = self.object_class(src).map(str::to_string);
+        let desc: &str = match (&src_ty, desc.starts_with("[L") || desc.starts_with("[[")) {
+            (Some(t), true) if t.starts_with("[L") || t.starts_with("[[") => t.as_str(),
+            _ => desc,
+        };
         let out = self.alloc_array(desc, n)?;
         for i in 0..n {
             self.array_set_at(out, i, elems[(from + i as i32) as usize])?;
@@ -21164,7 +25045,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 if !self.deep_equals_impl(*x as u32, *y as u32, visited, pc)? {
                     return Ok(false);
                 }
-            } else if !self.key_equals(*x as u32, *y as u32) {
+            } else if !self.key_equals_mut(*x as u32, *y as u32, pc) {
                 return Ok(false);
             }
         }
@@ -21309,7 +25190,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 if x == 0 || y == 0 {
                     x == y
                 } else {
-                    self.key_equals(x as u32, y as u32)
+                    self.key_equals_mut(x as u32, y as u32, pc)
                 }
             } else {
                 x == y
@@ -21344,7 +25225,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 }
                 Some(h)
             }
-            "([J)J" => {
+            "([J)I" => {
                 let mut h: i32 = 1;
                 for v in &elems {
                     let v = *v as i64;
@@ -21354,28 +25235,28 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 }
                 Some(h)
             }
-            "([B)B" => {
+            "([B)I" => {
                 let mut h: i32 = 1;
                 for v in &elems {
                     h = h.wrapping_mul(31).wrapping_add(*v as i8 as i32);
                 }
                 Some(h)
             }
-            "([S)S" => {
+            "([S)I" => {
                 let mut h: i32 = 1;
                 for v in &elems {
                     h = h.wrapping_mul(31).wrapping_add(*v as i16 as i32);
                 }
                 Some(h)
             }
-            "([C)C" => {
+            "([C)I" => {
                 let mut h: i32 = 1;
                 for v in &elems {
                     h = h.wrapping_mul(31).wrapping_add(*v as u16 as i32);
                 }
                 Some(h)
             }
-            "([Z)Z" => {
+            "([Z)I" => {
                 let mut h: i32 = 1;
                 for v in &elems {
                     h = h
@@ -21384,14 +25265,14 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 }
                 Some(h)
             }
-            "([F)F" => {
+            "([F)I" => {
                 let mut h: i32 = 1;
                 for v in &elems {
                     h = h.wrapping_mul(31).wrapping_add(*v as u32 as i32);
                 }
                 Some(h)
             }
-            "([D)D" => {
+            "([D)I" => {
                 let mut h: i32 = 1;
                 for v in &elems {
                     let v = *v;
@@ -21541,7 +25422,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 let s = match sub { Ok(Outcome::ReturnObject(x)) => self.string_value(x).unwrap_or("").to_string(), _ => self.object_repr(h) };
                 parts.push(s);
             } else {
-                parts.push(self.object_repr(h));
+                parts.push(self.to_text(h, pc)?);
             }
         }
         let text = format!("[{}]", parts.join(", "));
@@ -21563,7 +25444,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let elems = self.array_elems_snapshot(arr, pc)?;
         let parts: Vec<String> = elems
             .iter()
-            .map(|v| match sig {
+            .map(|v| Ok(match sig {
                 "([B)Ljava/lang/String;" => (*v as u8 as i8).to_string(),
                 "([C)Ljava/lang/String;" => char::from_u32(*v as u32)
                     .unwrap_or('\0')
@@ -21574,15 +25455,9 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 "([F)Ljava/lang/String;" => java_f32_to_string(f32::from_bits(*v as u32)),
                 "([D)Ljava/lang/String;" => java_f64_to_string(f64::from_bits(*v)),
                 "([Z)Ljava/lang/String;" => (*v != 0).to_string(),
-                _ => {
-                    if *v == 0 {
-                        "null".to_string()
-                    } else {
-                        self.object_repr(*v as u32)
-                    }
-                }
-            })
-            .collect();
+                _ => self.to_text(*v as u32, pc)?,
+            }))
+            .collect::<Result<_, VmError>>()?;
         let text = format!("[{}]", parts.join(", "));
         let h = self.alloc_string(&text);
         Ok(Outcome::ReturnObject(h))
@@ -21676,6 +25551,29 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 ((u ^ (u >> 32)) & 0xFFFF_FFFF) as u32 as i32
             }
             _ => receiver as i32,
+        };
+        Ok(Outcome::ReturnInt(hash))
+    }
+
+    pub(super) fn native_boxed_static_hash_code(
+        &mut self,
+        args: &[u32],
+        sig: &str,
+    ) -> Result<Outcome, VmError> {
+        // Java 8 static hashCode(value) on wrapper classes.
+        let a = args.first().copied().unwrap_or(0);
+        let hash = match sig {
+            "(Z)I" => if a != 0 { 1231 } else { 1237 },
+            "(B)I" => a as u8 as i8 as i32,
+            "(S)I" => a as u16 as i16 as i32,
+            "(C)I" => (a & 0xFFFF) as i32,
+            "(F)I" => Self::float_bits_canonical(a) as i32,
+            "(J)I" | "(D)I" => {
+                let u = ((args.get(1).copied().unwrap_or(0) as u64) << 32) | a as u64;
+                let u = if sig == "(D)I" { Self::double_bits_canonical(u) } else { u };
+                ((u ^ (u >> 32)) & 0xFFFF_FFFF) as u32 as i32
+            }
+            _ => a as i32,
         };
         Ok(Outcome::ReturnInt(hash))
     }
@@ -21920,7 +25818,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let size = data.len();
         let eh = self.push_object(Object {
             class: "Ljava/util/zip/ZipEntry;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustZipEntry {
                 name: entry.name.clone(),
                 size,
@@ -22117,7 +26015,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
     }
 
-    pub(super) fn native_zip_output_write(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_zip_output_write(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
@@ -22138,7 +26036,10 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             (0..len)
                 .map(|i| self.array_get(buf, offset + i, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
-        } else if let Some(len) = self.array_len(second) {
+        } else if sig.starts_with("([B)") {
+            // By signature: an int argument is never an array, even if
+            // its value is a live array handle.
+            let len = self.array_len_checked(second, pc)?;
             (0..len)
                 .map(|i| self.array_get(second, i as i32, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
@@ -22241,7 +26142,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             .find_method(&inner_class, "write", "([BII)V")
             .ok_or_else(|| VmError::NoSuchMethod("inner stream has no write".into()))?;
         let len = bytes.len() as u32;
-        self.exec_method(&write, "([BII)V", &[inner, arr, 0, len], pc)?;
+        self.exec_method("", &write, "([BII)V", &[inner, arr, 0, len], pc)?;
         Ok(())
     }
 
@@ -22274,7 +26175,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if inner != 0 {
             if let Some(cls) = self.object_class(inner).map(|s| s.to_string()) {
                 if let Some(close) = self.find_method(&cls, "close", "()V") {
-                    let _ = self.exec_method(&close, "()V", &[inner], pc);
+                    let _ = self.exec_method("", &close, "()V", &[inner], pc);
                 }
             }
         }
@@ -22295,7 +26196,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         self.native_crc32_init(args, pc)
     }
 
-    pub(super) fn native_crc32_update(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_crc32_update(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let state = match self.object(receiver).map(|o| &o.kind) {
             Some(ObjectKind::RustCrc32(s)) => *s,
@@ -22321,7 +26222,10 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             (0..len)
                 .map(|i| self.array_get(buf, offset + i, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
-        } else if let Some(len) = self.array_len(second) {
+        } else if sig.starts_with("([B)") {
+            // By signature: an int argument is never an array, even if
+            // its value is a live array handle.
+            let len = self.array_len_checked(second, pc)?;
             (0..len)
                 .map(|i| self.array_get(second, i as i32, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
@@ -22363,7 +26267,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         self.native_adler_init(args, pc)
     }
 
-    pub(super) fn native_adler_update(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_adler_update(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         let state = match self.object(receiver).map(|o| &o.kind) {
             Some(ObjectKind::RustAdler32(s)) => *s,
@@ -22389,7 +26293,10 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             (0..len)
                 .map(|i| self.array_get(buf, offset + i, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
-        } else if let Some(len) = self.array_len(second) {
+        } else if sig.starts_with("([B)") {
+            // By signature: an int argument is never an array, even if
+            // its value is a live array handle.
+            let len = self.array_len_checked(second, pc)?;
             (0..len)
                 .map(|i| self.array_get(second, i as i32, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
@@ -22525,7 +26432,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         Ok(Outcome::ReturnVoid)
     }
 
-    pub(super) fn native_gzip_write(&mut self, args: &[u32], pc: usize) -> Result<Outcome, VmError> {
+    pub(super) fn native_gzip_write(&mut self, args: &[u32], sig: &str, pc: usize) -> Result<Outcome, VmError> {
         let receiver = args.first().copied().unwrap_or(0);
         if receiver == 0 {
             return Err(VmError::NullPointer { pc });
@@ -22546,7 +26453,10 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             (0..len)
                 .map(|i| self.array_get(buf, offset + i, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
-        } else if let Some(len) = self.array_len(second) {
+        } else if sig.starts_with("([B)") {
+            // By signature: an int argument is never an array, even if
+            // its value is a live array handle.
+            let len = self.array_len_checked(second, pc)?;
             (0..len)
                 .map(|i| self.array_get(second, i as i32, pc).map(|v| v as u8))
                 .collect::<Result<Vec<u8>, VmError>>()?
@@ -22622,7 +26532,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             .find_method(&inner_class, "write", "([BII)V")
             .ok_or_else(|| VmError::NoSuchMethod("inner stream has no write".into()))?;
         let len = bytes.len() as u32;
-        self.exec_method(&write, "([BII)V", &[inner, arr, 0, len], pc)?;
+        self.exec_method("", &write, "([BII)V", &[inner, arr, 0, len], pc)?;
         Ok(())
     }
 
@@ -22649,7 +26559,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         if inner != 0 {
             if let Some(cls) = self.object_class(inner).map(|s| s.to_string()) {
                 if let Some(close) = self.find_method(&cls, "close", "()V") {
-                    let _ = self.exec_method(&close, "()V", &[inner], pc);
+                    let _ = self.exec_method("", &close, "()V", &[inner], pc);
                 }
             }
         }
@@ -23142,7 +27052,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 };
                 let h = self.push_object(Object {
                     class: "Landroid/graphics/Matrix$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustMatrix(std::array::from_fn(|i| m[i].to_bits())),
                     marked: false,
                 });
@@ -23520,7 +27430,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn path_new_object(&mut self, verbs: Vec<u8>, pts: Vec<(f32, f32)>, fill_type: i32) -> u32 {
         self.push_object(Object {
             class: "Landroid/graphics/Path$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustPath {
                 verbs,
                 pts: pts.iter().map(|&(x, y)| (x.to_bits(), y.to_bits())).collect(),
@@ -24474,7 +28384,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn region_new_object(&mut self, rects: Vec<[i32; 4]>) -> u32 {
         self.push_object(Object {
             class: "Landroid/graphics/Region$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustRegion(rects),
             marked: false,
         })
@@ -25230,7 +29140,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 let rects = self.region_get(h, pc)?;
                 let iter_h = self.push_object(Object {
                     class: "Landroid/graphics/RegionIterator$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustRegionIter { rects, index: 0 },
                     marked: false,
                 });
@@ -25718,7 +29628,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 let (verbs, pts) = path_snapshot(self, arg(0))?;
                 let h = self.push_object(Object {
                     class: "Landroid/graphics/PathMeasure$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustPathMeasure {
                         verbs,
                         pts,
@@ -25998,7 +29908,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn paint_new_object(&mut self, state: &PaintState) -> u32 {
         self.push_object(Object {
             class: "Landroid/graphics/Paint$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustPaint(PaintBits {
                 color: state.color,
                 flags: state.flags,
@@ -26634,23 +30544,29 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             "getFontMetrics" => {
                 let state = self.paint_read(handle, pc)?;
                 let m = Self::paint_metrics(&state);
-                self.paint_write_metrics_float(
-                    arg(1),
-                    "Landroid/graphics/Paint$FontMetrics;",
-                    m,
-                    pc,
-                )?;
+                // AOSP accepts a null metrics object (ES address
+                // bar passes null and only wants the height).
+                if arg(1) != 0 {
+                    self.paint_write_metrics_float(
+                        arg(1),
+                        "Landroid/graphics/Paint$FontMetrics;",
+                        m,
+                        pc,
+                    )?;
+                }
                 Ok(Outcome::ReturnInt((m[2] - m[1] + m[4]).to_bits() as i32))
             }
             "getFontMetricsInt" => {
                 let state = self.paint_read(handle, pc)?;
                 let m = Self::paint_metrics(&state);
-                self.paint_write_metrics_int(
-                    arg(1),
-                    "Landroid/graphics/Paint$FontMetricsInt;",
-                    m,
-                    pc,
-                )?;
+                if arg(1) != 0 {
+                    self.paint_write_metrics_int(
+                        arg(1),
+                        "Landroid/graphics/Paint$FontMetricsInt;",
+                        m,
+                        pc,
+                    )?;
+                }
                 let round = |x: f32| (x + 0.5).floor() as i32;
                 Ok(Outcome::ReturnInt(
                     round(m[2]) - round(m[1]) + round(m[4]),
@@ -26998,7 +30914,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn shader_new_object(&mut self, bits: ShaderBits) -> u32 {
         self.push_object(Object {
             class: "Landroid/graphics/Shader$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustShader(bits),
             marked: false,
         })
@@ -27057,7 +30973,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         };
         let h = self.push_object(Object {
             class: "Landroid/graphics/ColorFilter$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustColorFilter(bits),
             marked: false,
         });
@@ -27084,7 +31000,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let _ = pc;
         let h = self.push_object(Object {
             class: "Landroid/graphics/Xfermode$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustXfermode { kind, a, b, c },
             marked: false,
         });
@@ -27272,7 +31188,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn path_effect_new_object(&mut self, bits: PathEffectBits) -> u32 {
         self.push_object(Object {
             class: "Landroid/graphics/PathEffect$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustPathEffect(bits),
             marked: false,
         })
@@ -27388,7 +31304,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         };
         let h = self.push_object(Object {
             class: "Landroid/graphics/MaskFilter$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustMaskFilter(bits),
             marked: false,
         });
@@ -27407,7 +31323,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             "nativeConstructor" => {
                 let h = self.push_object(Object {
                     class: "Landroid/graphics/Rasterizer$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustLayerRasterizer(Vec::new()),
                     marked: false,
                 });
@@ -27451,7 +31367,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 }
                 let h = self.push_object(Object {
                     class: "Landroid/graphics/DrawFilter$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustDrawFilter { clear, set },
                     marked: false,
                 });
@@ -27527,7 +31443,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 let this_h = arg(0);
                 let h = self.push_object(Object {
                     class: "Landroid/graphics/Camera$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustCamera(vec![Self::camera_mat_id()]),
                     marked: false,
                 });
@@ -27642,7 +31558,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let new_face = |vm: &mut Vm, family: Option<String>, style: i32, file: Option<String>| {
             let h = vm.push_object(Object {
                 class: "Landroid/graphics/Typeface$Native;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::RustTypeface { family, style, file },
                 marked: false,
             });
@@ -27771,7 +31687,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 let elem = (arg(0) as u8) as usize;
                 let h = self.push_object(Object {
                     class: "Landroid/graphics/Interpolator$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustInterpolator {
                         elem,
                         frames: Self::interp_new(elem, arg(1) as i32),
@@ -28072,7 +31988,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     ) -> Result<u32, VmError> {
         let h = self.push_object(Object {
             class: "Landroid/graphics/Bitmap$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustBitmap(bits),
             marked: false,
         });
@@ -28380,7 +32296,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                     ObjectKind::RustByteBuffer { data, pos, scale, .. } => {
                         let start = *pos * *scale;
                         if data.len() < start + bytes.len() {
-                            data.resize(start + bytes.len(), 0);
+                            return Err(VmError::Throw("Ljava/lang/RuntimeException;".into(), "Buffer not large enough for pixels".into()));
                         }
                         data[start..start + bytes.len()].copy_from_slice(&bytes);
                         Ok(Outcome::ReturnVoid)
@@ -29696,7 +33612,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         Some((BitmapBits { width: w, height: h, config: 6, opaque, pixels }, ninepatch))
     }
 
-    fn field_value_by_name(&self, handle: u32, name: &str) -> u32 {
+    pub(crate) fn field_value_by_name(&self, handle: u32, name: &str) -> u32 {
         self.object(handle)
             .and_then(|o| {
                 o.fields
@@ -29736,9 +33652,27 @@ fn format_unsigned(u: u64, radix: i32) -> String {
             return None;
         }
         use std::io::{Read, Seek, SeekFrom};
-        use std::os::fd::BorrowedFd;
-        let borrowed = unsafe { BorrowedFd::borrow_raw(word) };
-        let mut file: std::fs::File = borrowed.try_clone_to_owned().ok()?.into();
+        #[cfg(unix)]
+        let mut file: std::fs::File = {
+            use std::os::fd::BorrowedFd;
+            let borrowed = unsafe { BorrowedFd::borrow_raw(word) };
+            borrowed.try_clone_to_owned().ok()?.into()
+        };
+        #[cfg(windows)]
+        let mut file: std::fs::File = {
+            use std::os::windows::io::{BorrowedHandle, OwnedHandle};
+            extern "C" {
+                fn _get_osfhandle(fd: i32) -> isize;
+            }
+            let handle = unsafe { _get_osfhandle(word) };
+            if handle == -1 {
+                return None;
+            }
+            let borrowed =
+                unsafe { BorrowedHandle::borrow_raw(handle as *mut std::ffi::c_void) };
+            let owned: OwnedHandle = borrowed.try_clone_to_owned().ok()?;
+            owned.into()
+        };
         let pos = file.stream_position().ok()?;
         file.seek(SeekFrom::Start(0)).ok()?;
         let mut bytes = Vec::new();
@@ -29826,9 +33760,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         let obj = self.bitmap_java_object(false, bits, pc)?;
         if let Some(chunk) = ninepatch {
             let arr = self.alloc_array("[B", chunk.len())?;
-            for (i, b) in chunk.iter().enumerate() {
-                self.array_set_at(arr, i, *b as u64)?;
-            }
+            self.write_byte_array(arr, 0, &chunk);
             self.set_field_by_name(obj, "mNinePatchChunk", "[B", arr);
         }
         Ok(Outcome::ReturnObject(obj))
@@ -29930,9 +33862,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                     }
                 }
                 let arr = self.alloc_array("[B", out.len())?;
-                for (i, b) in out.iter().enumerate() {
-                    self.array_set_at(arr, i, *b as u64)?;
-                }
+                self.write_byte_array(arr, 0, &out);
                 Ok(Outcome::ReturnObject(arr))
             }
             _ => Err(VmError::NoSuchMethod(format!("Base64Utils.{name}"))),
@@ -29982,7 +33912,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         }
     }
 
-    pub(super) fn native_statfs_fn(
+    pub(crate) fn native_statfs_fn(
         &mut self,
         args: &[u32],
         name: &str,
@@ -30067,7 +33997,8 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                     Some(s) => s.to_string(),
                     None => return Err(VmError::IllegalArgument(String::new())),
                 };
-                match statvfs_words(&path) {
+                let host = self.host_path_for(&path);
+                match statvfs_words(&host.to_string_lossy()) {
                     Some([bsize, blocks, bfree, bavail]) => {
                         self.set_field_by_name(receiver, "mBlockSize", "I", bsize);
                         self.set_field_by_name(receiver, "mBlockCount", "I", blocks);
@@ -30251,9 +34182,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                     .collect();
                 for entry in matching {
                     let arr = self.alloc_array("[B", entry.len())?;
-                    for (i, b) in entry.iter().enumerate() {
-                        self.array_set_at(arr, i, *b as u64)?;
-                    }
+                    self.write_byte_array(arr, 0, &entry);
                     let ev = self.alloc_object("Landroid/util/EventLog$Event;")?;
                     self.call_instance(ev, "<init>", "([B)V", &[ev, arr])?;
                     self.call_instance(
@@ -30562,9 +34491,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                     sha1_digest(&buf).to_vec()
                 };
                 let arr = self.alloc_array("[B", hash.len())?;
-                for (i, b) in hash.iter().enumerate() {
-                    self.array_set_at(arr, i, *b as u64)?;
-                }
+                self.write_byte_array(arr, 0, &hash);
                 Ok(Outcome::ReturnObject(arr))
             }
             _ => Err(VmError::NoSuchMethod(format!("MessageDigest.{name}"))),
@@ -31245,7 +35172,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
         // keeps the JNI failure values: no HAVE_MALLOC_H -> -1,
         // unreadable smaps -> all-zero stats written through,
         // unreadable /proc/binder/stats -> -1.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         fn mallinfo_field(field: usize) -> i64 {
             #[repr(C)]
             struct MallInfo {
@@ -31268,6 +35195,11 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 info.arena, info.ordblks, info.smblks, info.hblks, info.uordblks,
                 info.fordblks, info.keepcost, info.mxordblks, info.usmblks, info.fsmblks,
             ][field] as i64
+        }
+        #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+        fn mallinfo_field(_field: usize) -> i64 {
+            // musl no tiene mallinfo (glibc): valores JNI de fallo.
+            -1
         }
         #[cfg(target_os = "linux")]
         fn load_maps(pid: i32) -> [i32; 9] {
@@ -32066,7 +35998,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 };
                 let handle = self.push_object(Object {
                     class: "<res-string-pool>".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustStringPool(pool),
                     marked: false,
                 });
@@ -32738,7 +36670,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn canvas_new_object(&mut self, bits: CanvasBits) -> u32 {
         self.push_object(Object {
             class: "Landroid/graphics/Canvas$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustCanvas(bits),
             marked: false,
         })
@@ -33704,7 +37636,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn picture_new_object(&mut self, bits: PictureBits) -> u32 {
         self.push_object(Object {
             class: "Landroid/graphics/Picture$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustPicture(bits),
             marked: false,
         })
@@ -34279,7 +38211,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 }
                 let h = self.push_object(Object {
                     class: "Landroid/graphics/Region$Native;".into(),
-                    fields: HashMap::new(),
+                    fields: Default::default(),
                     kind: ObjectKind::RustRegion(rects),
                     marked: false,
                 });
@@ -34748,9 +38680,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
                 let stream = arg(1);
                 for chunk in bytes.chunks(8192) {
                     let arr = self.alloc_array("[B", chunk.len())?;
-                    for (i, b) in chunk.iter().enumerate() {
-                        self.array_set_at(arr, i, *b as u64)?;
-                    }
+                    self.write_byte_array(arr, 0, &chunk);
                     if self.call_instance(stream, "write", "([B)V", &[stream, arr]).is_err() {
                         return Ok(Outcome::ReturnInt(0));
                     }
@@ -34810,7 +38740,7 @@ fn format_unsigned(u: u64, radix: i32) -> String {
     fn movie_new_object(&mut self, bits: MovieBits) -> Result<u32, VmError> {
         let h = self.push_object(Object {
             class: "Landroid/graphics/Movie$Native;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustMovie(bits),
             marked: false,
         });
@@ -35357,13 +39287,13 @@ impl Vm {
 /// A simple echo service that copies the transaction data into the reply,
 /// used by `ServiceManager.addService` when registering services from DEX.
 struct ServiceEcho;
-impl android2_binder::Binder for ServiceEcho {
+impl asteroid_binder::Binder for ServiceEcho {
     fn on_transact(
         &mut self,
         _code: u32,
         data: &[u8],
         reply: &mut Vec<u8>,
-    ) -> Result<(), android2_binder::BinderError> {
+    ) -> Result<(), asteroid_binder::BinderError> {
         reply.extend_from_slice(data);
         Ok(())
     }
@@ -35518,6 +39448,29 @@ impl Vm {
         Ok(Outcome::ReturnInt(0))
     }
 
+    /// ThreadGroup.uncaughtException (AOSP): the default handler if
+    /// one is set, else "Exception in thread" on the log. The process
+    /// is not killed here: the default handler decides that.
+    pub(super) fn native_thread_group_uncaught(&mut self, args: &[u32], _pc: usize) -> Result<Outcome, VmError> {
+        let thread = args.get(1).copied().unwrap_or(0);
+        let error = args.get(2).copied().unwrap_or(0);
+        let key = ("Ljava/lang/Thread;".to_string(), "defaultHandler".to_string(), "Ljava/lang/Thread$UncaughtExceptionHandler;".to_string());
+        let handler = self.statics.get(&key).copied().unwrap_or(0);
+        if handler != 0 && self.object_class(handler) != Some("Ljava/lang/ThreadGroup;") {
+            return match self.call_instance(handler, "uncaughtException",
+                "(Ljava/lang/Thread;Ljava/lang/Throwable;)V", &[handler, thread, error]) {
+                Ok(_) => Ok(Outcome::ReturnVoid),
+                Err(e) => {
+                    self.log_framework(format!("UncaughtExceptionHandler falló: {e:?}"));
+                    Ok(Outcome::ReturnVoid)
+                }
+            };
+        }
+        let text = self.describe_exception(error);
+        self.log_framework(format!("Exception in thread: {text}"));
+        Ok(Outcome::ReturnVoid)
+    }
+
     pub(super) fn native_thread_group_destroy(
         &mut self,
         _args: &[u32],
@@ -35594,7 +39547,7 @@ impl Vm {
                     None => Err(VmError::NoSuchElement),
                 }
             }
-            "peekFirst" => {
+            "peekFirst" | "peek" => {
                 let elems = self.al_elems_mut(receiver, pc)?;
                 Ok(Outcome::ReturnObject(elems.first().copied().unwrap_or(0)))
             }
@@ -35656,15 +39609,21 @@ impl Vm {
     ) -> Result<Outcome, VmError> {
         // args: [loader, interfaces[], handler]
         let _loader = args.first().copied().unwrap_or(0);
-        let _interfaces = args.get(1).copied().unwrap_or(0);
+        let interfaces_handle = args.get(1).copied().unwrap_or(0);
         let handler = args.get(2).copied().unwrap_or(0);
+        let interfaces: Vec<u32> = match self.object(interfaces_handle).map(|o| &o.kind) {
+            Some(ObjectKind::Array { elems, .. }) => {
+                elems.iter().map(|v| v as u32).collect()
+            }
+            _ => Vec::new(),
+        };
 
         let proxy = self.push_object(Object {
             class: "Ljava/lang/reflect/Proxy;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::RustProxy {
                 handler,
-                interfaces: Vec::new(),
+                interfaces,
             },
             marked: false,
         });
@@ -35713,12 +39672,9 @@ impl Vm {
         args: &[u32],
         _pc: usize,
     ) -> Result<Outcome, VmError> {
-        // args: [receiver]
-        let _receiver = args.first().copied().unwrap_or(0);
-        // Return a fixed string handle for package metadata.
-        // Phase-1: return null string handle (empty). Real implementation
-        // would allocate a String object with the package name/version.
-        Ok(Outcome::ReturnObject(0))
+        let receiver = args.first().copied().unwrap_or(0);
+        let name_h = self.obj_field(receiver, "Ljava/lang/Package;", "name", "Ljava/lang/String;");
+        Ok(Outcome::ReturnObject(name_h))
     }
 
     /// `java.lang.SecurityManager` native implementations.
@@ -35738,23 +39694,164 @@ impl Vm {
     /// Phase-1 stubs: `loadClass`/`findClass` return null (class not found via
     /// custom loader), `defineClass` returns null, `getParent` returns null.
     /// Real class loading is handled by the VM's bootstrap/class registration.
+    /// El cargador de clases de la app: uno solo, el mismo para Class,
+    /// Context y Thread. Vive en un campo estático para que el GC lo conserve.
+    pub(super) fn app_class_loader(&mut self) -> Result<u32, VmError> { self.class_loader(false) }
+
+    /// Clase `desc` buscada con el cargador `loader`.
+    fn class_from(&self, loader: u32, desc: &str) -> Result<String, VmError> {
+        let engine = (loader != 0 && self.statics.get(&Self::class_loader_key(true)) == Some(&loader)) || self.called_by_web_engine();
+        let own = self.class_seen(desc, engine);
+        if self.foreign_class(&own, engine) { Err(VmError::ClassNotFound(desc.to_string())) } else { Ok(own) }
+    }
+
+    fn class_loader_key(engine: bool) -> (String, String, String) {
+        const CL: &str = "Ljava/lang/ClassLoader;";
+        (CL.to_string(), if engine { "a2:web" } else { "a2:app" }.to_string(), CL.to_string())
+    }
+
+    /// El del motor web es otro: su código nativo le pide clases que la app
+    /// que lo usa puede traer también, con el mismo nombre.
+    fn class_loader(&mut self, engine: bool) -> Result<u32, VmError> {
+        const CL: &str = "Ljava/lang/ClassLoader;";
+        let key = Self::class_loader_key(engine);
+        if let Some(h) = self.statics.get(&key).copied().filter(|h| *h != 0) { return Ok(h); }
+        let h = self.alloc_object(CL)?;
+        self.statics.insert(key, h);
+        Ok(h)
+    }
+
     pub(super) fn native_class_loader_fn(
         &mut self,
-        _args: &[u32],
-        _pc: usize,
+        args: &[u32],
+        name: &str,
+        pc: usize,
     ) -> Result<Outcome, VmError> {
-        Ok(Outcome::ReturnObject(0))
+        match name {
+            "loadClass" | "findClass" | "findLoadedClass" => {
+                let dotted = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+                let desc = if dotted.starts_with('L') && dotted.ends_with(';') {
+                    dotted.clone()
+                } else if dotted.starts_with('[') {
+                    dotted.clone()
+                } else {
+                    format!("L{};", dotted.replace('.', "/"))
+                };
+                self.log_framework(format!("ClassLoader.loadClass({dotted}) -> {desc}"));
+                match self.class_from(args.first().copied().unwrap_or(0), &desc).and_then(|d| self.class_object_for(&d)) {
+                    Ok(h) => Ok(Outcome::ReturnObject(h)),
+                    Err(e) => {
+                        self.log_framework(format!("ClassLoader.loadClass({dotted}) falló: {e:?}"));
+                        Err(VmError::Throw("Ljava/lang/ClassNotFoundException;".into(), dotted))
+                    }
+                }
+            }
+            "getParent" => Ok(Outcome::ReturnObject(0)),
+            "getSystemClassLoader" => Ok(Outcome::ReturnObject(self.app_class_loader()?)),
+            "getResources" | "getSystemResources" => {
+                let at = usize::from(name == "getResources");
+                let n = self.receiver_string(args.get(at).copied().unwrap_or(0), pc)?;
+                let list = self.alloc_object("Ljava/util/Vector;")?;
+                self.local_roots.push(list);
+                let r = (|| {
+                    self.call_instance(list, "<init>", "()V", &[list])?;
+                    let url = self.resource_url(&n)?;
+                    if url != 0 { self.call_instance(list, "addElement", "(Ljava/lang/Object;)V", &[list, url])?; }
+                    self.call_instance(list, "elements", "()Ljava/util/Enumeration;", &[list])
+                })();
+                self.local_roots.pop();
+                r
+            }
+            "getResourceAsStream" => {
+                let n = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+                let Some(bytes) = self.apk_resource(&n).and_then(|p| self.android_file_bytes(&p)) else {
+                    return Ok(Outcome::ReturnObject(0));
+                };
+                let h = self.push_object(Object {
+                    class: "Ljava/io/InputStream;".into(),
+                    fields: Default::default(),
+                    kind: ObjectKind::InputStream { data: bytes, pos: 0 },
+                    marked: false,
+                });
+                Ok(Outcome::ReturnObject(h))
+            }
+            "getResource" => {
+                let n = self.receiver_string(args.get(1).copied().unwrap_or(0), pc)?;
+                Ok(Outcome::ReturnObject(self.resource_url(&n)?))
+            }
+            _ => Ok(Outcome::ReturnObject(0)),
+        }
     }
 
     /// `java.lang.ProcessBuilder` native implementations.
     ///
     /// Phase-1 stubs: `start` returns null (no real process spawning yet).
+    /// `java.lang.ProcessBuilder` / `java.lang.Process`. The app
+    /// does not get host processes: the device's own tools are
+    /// interpreted. `getprop [name]` answers from the system
+    /// properties (as toybox does); any other command starts, prints
+    /// nothing and exits 0. Output is a ByteArrayInputStream.
     pub(super) fn native_process_builder_fn(
         &mut self,
-        _args: &[u32],
+        args: &[u32],
+        name: &str,
+        _sig: &str,
         _pc: usize,
     ) -> Result<Outcome, VmError> {
-        Ok(Outcome::ReturnObject(0))
+        const PB: &str = "Ljava/lang/ProcessBuilder;";
+        const P: &str = "Ljava/lang/Process;";
+        let recv = args.first().copied().unwrap_or(0);
+        match name {
+            "<init>" | "command" => {
+                self.set_obj_field(recv, PB, "a2:cmd", "[Ljava/lang/String;", args.get(1).copied().unwrap_or(0));
+                Ok(if name == "command" { Outcome::ReturnObject(recv) } else { Outcome::ReturnVoid })
+            }
+            "redirectErrorStream" => Ok(Outcome::ReturnObject(recv)),
+            "start" => {
+                let arr = self.obj_field(recv, PB, "a2:cmd", "[Ljava/lang/String;");
+                let n = self.array_len(arr).unwrap_or(0);
+                let cmd: Vec<String> = (0..n)
+                    .map(|i| {
+                        let h = self.array_get_at(arr, i).unwrap_or(0) as u32;
+                        self.string_value(h).unwrap_or("").to_string()
+                    })
+                    .collect();
+                let tool = cmd.first().map(|c| c.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default();
+                let out = match tool.as_str() {
+                    "getprop" => match cmd.get(1) {
+                        Some(k) => format!("{}\n", self.system_props.get(k.as_str()).cloned().unwrap_or_default()),
+                        None => {
+                            let mut v: Vec<_> = self.system_props.iter().map(|(k, v)| format!("[{k}]: [{v}]\n")).collect();
+                            v.sort();
+                            v.concat()
+                        }
+                    },
+                    _ => String::new(),
+                };
+                self.log_framework(format!("Process: {cmd:?} interpretado ({} bytes)", out.len()));
+                let p = self.alloc_object(P)?;
+                let bytes = self.alloc_byte_array(out.as_bytes());
+                self.set_obj_field(p, P, "a2:out", "[B", bytes);
+                Ok(Outcome::ReturnObject(p))
+            }
+            "getInputStream" | "getErrorStream" => {
+                let bytes = if name == "getInputStream" {
+                    self.obj_field(recv, P, "a2:out", "[B")
+                } else {
+                    self.alloc_byte_array(&[])
+                };
+                let s = self.alloc_object("Ljava/io/ByteArrayInputStream;")?;
+                self.call_instance(s, "<init>", "([B)V", &[s, bytes])?;
+                Ok(Outcome::ReturnObject(s))
+            }
+            "getOutputStream" => {
+                let s = self.alloc_object("Ljava/io/ByteArrayOutputStream;")?;
+                self.call_instance(s, "<init>", "()V", &[s])?;
+                Ok(Outcome::ReturnObject(s))
+            }
+            "waitFor" | "exitValue" => Ok(Outcome::ReturnInt(0)),
+            _ => Ok(Outcome::ReturnVoid),
+        }
     }
 
     /// `java.lang.RuntimePermission` native implementations.
@@ -35803,16 +39900,68 @@ impl Vm {
         Ok(Outcome::ReturnObject(0))
     }
 
-    /// `java.util.ServiceLoader` native implementations.
-    ///
-    /// Phase-1 stubs: `load` returns null (no service providers registered),
-    /// `iterator` returns null (empty iteration).
+    /// `java.util.ServiceLoader`: providers listed in the APK's
+    /// `META-INF/services/<interface>` (as libcore reads them through
+    /// the class loader), instantiated with their no-arg constructor
+    /// when iterated.
     pub(super) fn native_service_loader_fn(
         &mut self,
-        _args: &[u32],
-        _pc: usize,
+        args: &[u32],
+        name: &str,
+        pc: usize,
     ) -> Result<Outcome, VmError> {
-        Ok(Outcome::ReturnObject(0))
+        const SL: &str = "Ljava/util/ServiceLoader;";
+        match name {
+            "load" | "loadInstalled" => {
+                let cls = args.first().copied().unwrap_or(0);
+                let desc = self.class_descriptor_of(cls).ok_or(VmError::NullPointer { pc })?;
+                let h = self.alloc_object(SL)?;
+                let d = self.alloc_string(&desc);
+                self.set_obj_field(h, SL, "service", "Ljava/lang/String;", d);
+                Ok(Outcome::ReturnObject(h))
+            }
+            "reload" => Ok(Outcome::ReturnVoid),
+            _ => {
+                let recv = args.first().copied().unwrap_or(0);
+                let dh = self.obj_field(recv, SL, "service", "Ljava/lang/String;");
+                let desc = self.string_value(dh).unwrap_or("").to_string();
+                let binary = crate::spaces::java_name(&desc);
+                let mut providers = Vec::new();
+                if let Some(pkg) = self.package_name.clone() {
+                    let apk = self.package_code_path(&pkg);
+                    if let Some(bytes) = self.android_file_bytes(&format!("{apk}!/META-INF/services/{binary}")) {
+                        for line in String::from_utf8_lossy(&bytes).lines() {
+                            let l = line.split('#').next().unwrap_or("").trim();
+                            if !l.is_empty() {
+                                providers.push(self.class_here(&format!("L{};", l.replace('.', "/"))));
+                            }
+                        }
+                    }
+                }
+                let list = self.alloc_object("Ljava/util/ArrayList;")?;
+                self.call_instance(list, "<init>", "()V", &[list])?;
+                for p in providers {
+                    // Missing providers are skipped (R8 may strip them).
+                    if self.ensure_initialized(&p).is_err() || !self.classes.contains_key(&p) {
+                        continue;
+                    }
+                    let obj = self.alloc_object(&p)?;
+                    self.call_instance(obj, "<init>", "()V", &[obj])?;
+                    self.call_instance(list, "add", "(Ljava/lang/Object;)Z", &[list, obj])?;
+                }
+                if name == "findFirst" {
+                    let first = match self.call_instance(list, "isEmpty", "()Z", &[list])? {
+                        Outcome::ReturnInt(0) => match self.call_instance(list, "get", "(I)Ljava/lang/Object;", &[list, 0])? {
+                            Outcome::ReturnObject(o) => o,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    };
+                    return self.call_static_sig("Ljava/util/Optional;", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;", &[first]);
+                }
+                self.call_instance(list, "iterator", "()Ljava/util/Iterator;", &[list])
+            }
+        }
     }
 
     /// `java.util.Objects.requireNonNull(Object)` — returns the argument,
@@ -36552,55 +40701,145 @@ pub(super) fn native_math_exact_fn(
 pub(super) fn native_text_utils_fn(
     &mut self,
     args: &[u32],
-    _sig: &str,
+    sig: &str,
     name: &str,
     _pc: usize,
 ) -> Result<Outcome, VmError> {
-    match name {
-        "isEmpty" => {
-            let cs = args.first().copied().unwrap_or(0);
-            let empty = match cs {
-                0 => true,
-                h => match self.string_value(h) {
-                    Some(s) => s.is_empty(),
-                    None => true,
-                },
-            };
-            Ok(Outcome::ReturnInt(if empty { 1 } else { 0 }))
-        }
-        "join" => {
-            let delimiter_h = args.first().copied().unwrap_or(0);
-            let array_h = args.get(1).copied().unwrap_or(0);
-            let delimiter: String = self.string_value(delimiter_h).unwrap_or_default().to_string();
-            let mut result = String::new();
-            if array_h != 0 {
-                let elem_handles: Vec<u32> = {
-                    if let Some(obj) = self.heap.get_mut(array_h.wrapping_sub(1) as usize) {
-                        if let ObjectKind::Array { elems, .. } = &obj.kind {
-                            elems.iter().map(|e| *e as u32).collect()
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    }
-                };
-                for (i, elem_h) in elem_handles.into_iter().enumerate() {
-                    if elem_h != 0 {
-                        if i > 0 {
-                            result.push_str(&delimiter);
-                        }
-                        if let Some(s) = self.string_value(elem_h) {
-                            result.push_str(s);
-                        }
-                    }
-                }
-            }
-            let h = self.alloc_string(&result);
-            Ok(Outcome::ReturnObject(h))
-        }
-        _ => Err(VmError::NoSuchMethod(name.into())),
-    }
+    self.text_utils_call(args, sig, name)
 }
 }
 
+
+/// Decode bytes like java.lang.String(byte[], Charset): malformed input
+/// becomes U+FFFD. Unknown charsets decode as UTF-8 (Android's default).
+pub(crate) fn charset_decode(bytes: &[u8], label: &str) -> String {
+    let l = label.to_ascii_uppercase().replace('_', "-");
+    match l.as_str() {
+        "ISO-8859-1" | "LATIN1" | "ISO8859-1" | "8859-1" => bytes.iter().map(|&b| b as char).collect(),
+        "US-ASCII" | "ASCII" => bytes.iter().map(|&b| if b < 0x80 { b as char } else { '\u{FFFD}' }).collect(),
+        "UTF-16BE" | "UTF-16LE" | "UTF-16" => {
+            let (mut le, mut body) = (l == "UTF-16LE", bytes);
+            if l == "UTF-16" && body.len() >= 2 {
+                if body[..2] == [0xFF, 0xFE] { le = true; body = &body[2..]; }
+                else if body[..2] == [0xFE, 0xFF] { body = &body[2..]; }
+            }
+            let units: Vec<u16> = body.chunks(2).map(|c| {
+                let (a, b) = (c[0], *c.get(1).unwrap_or(&0));
+                if le { u16::from_le_bytes([a, b]) } else { u16::from_be_bytes([a, b]) }
+            }).collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Encode like String.getBytes(Charset): unmappable chars become '?'.
+pub(crate) fn charset_encode(s: &str, label: &str) -> Vec<u8> {
+    let l = label.to_ascii_uppercase().replace('_', "-");
+    match l.as_str() {
+        "ISO-8859-1" | "LATIN1" | "ISO8859-1" | "8859-1" => s.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect(),
+        "US-ASCII" | "ASCII" => s.chars().map(|c| if (c as u32) < 128 { c as u8 } else { b'?' }).collect(),
+        "UTF-16BE" => s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect(),
+        "UTF-16LE" => s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect(),
+        // Java's "UTF-16" encoder writes a big-endian BOM.
+        "UTF-16" => [0xFE, 0xFF].into_iter().chain(s.encode_utf16().flat_map(|u| u.to_be_bytes())).collect(),
+        _ => s.as_bytes().to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod charset_tests {
+    use super::{charset_decode, charset_encode};
+
+    #[test]
+    fn decode_and_encode_follow_java() {
+        assert_eq!(charset_decode(&[0x63, 0x61, 0x66, 0xC3, 0xA9], "UTF-8"), "café");
+        assert_eq!(charset_decode(&[0x63, 0xE9], "ISO-8859-1"), "cé");
+        assert_eq!(charset_decode(&[0xFF, 0xFE, 0x41, 0x00], "UTF-16"), "A");
+        assert_eq!(charset_encode("cé€", "ISO-8859-1"), vec![0x63, 0xE9, b'?']);
+        assert_eq!(charset_encode("A", "UTF-16"), vec![0xFE, 0xFF, 0x00, 0x41]);
+        assert_eq!(charset_encode("é", "utf_8"), vec![0xC3, 0xA9]);
+    }
+}
+
+/// Bytes that a value of this type takes for sun.misc.Unsafe.
+/// Separación entre dos campos en sun.misc.Unsafe. Los campos van alineados
+/// como en Android: protobuf escribe un booleano leyendo y escribiendo el int
+/// de la posición múltiplo de 4 en la que cae.
+const UNSAFE_STEP: i64 = 8;
+
+impl Vm {
+    /// Campo de una posición dada por objectFieldOffset.
+    fn unsafe_field(&self, offset: i64) -> Option<(String, String, String)> {
+        let i = usize::try_from(offset / UNSAFE_STEP - 1).ok()?;
+        self.unsafe_offsets.get(i).cloned()
+    }
+}
+
+fn unsafe_width(ty: &str) -> usize {
+    match ty {
+        "J" | "D" => 8,
+        "Z" | "B" => 1,
+        "C" | "S" => 2,
+        _ => 4,
+    }
+}
+
+/// Diferencia con UTC (minutos) de la zona por defecto, ahora.
+fn default_offset() -> i32 {
+    crate::localtime::offset_min(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+    )
+}
+
+/// Mezcla estable con comparador Java: puede lanzar, y uno incoherente da
+/// un orden cualquiera (`sort_by` de Rust abortaría el proceso).
+fn merge_sort<E>(mut v: Vec<u64>, le: &mut dyn FnMut(&u64, &u64) -> Result<bool, E>) -> Result<Vec<u64>, E> {
+    let mut width = 1;
+    while width < v.len() {
+        let mut out = Vec::with_capacity(v.len());
+        for pair in v.chunks(width * 2) {
+            let (a, b) = pair.split_at(width.min(pair.len()));
+            let (mut i, mut j) = (0, 0);
+            // Tramos ya en orden (lo más común): una sola comparación.
+            if b.is_empty() || le(&a[a.len() - 1], &b[0])? {
+                out.extend_from_slice(pair);
+                continue;
+            }
+            while i < a.len() && j < b.len() {
+                if le(&a[i], &b[j])? { out.push(a[i]); i += 1 } else { out.push(b[j]); j += 1 }
+            }
+            out.extend_from_slice(&a[i..]);
+            out.extend_from_slice(&b[j..]);
+        }
+        v = out;
+        width *= 2;
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod arrays_tests {
+    use super::*;
+
+    #[test]
+    fn merge_sort_is_stable_and_never_panics() {
+        for n in 0..70u64 {
+            let v: Vec<u64> = (0..n).map(|i| (i * 7919 % 13) << 32 | i).collect();
+            let mut want = v.clone();
+            want.sort();
+            assert_eq!(merge_sort::<()>(v.clone(), &mut |a, b| Ok(a >> 32 <= b >> 32)).unwrap(), want);
+            let mut flip = false;
+            assert_eq!(merge_sort::<()>(v, &mut |_, _| { flip = !flip; Ok(flip) }).unwrap().len(), n as usize);
+        }
+        assert_eq!(merge_sort(vec![2, 1], &mut |_, _| Err("x")), Err("x"));
+    }
+
+    #[test]
+    fn java_order() {
+        let d = |x: f64| Vm::java_order_key("D", x.to_bits());
+        assert!(d(f64::NEG_INFINITY) < d(-1.0) && d(-1.0) < d(-0.0) && d(-0.0) < d(0.0) && d(f64::INFINITY) < d(f64::NAN));
+        assert!(Vm::java_order_key("J", -5i64 as u64) < Vm::java_order_key("J", 3));
+        assert!(Vm::java_order_key("B", 0xff) < Vm::java_order_key("B", 0));
+    }
+}

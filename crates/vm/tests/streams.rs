@@ -1,5 +1,5 @@
-use android2_dex::{CatchEntry, CatchHandler, CodeItem, DexFile, TryItem};
-use android2_vm::{Outcome, Vm};
+use asteroid_dex::{CatchEntry, CatchHandler, CodeItem, DexFile, TryItem};
+use asteroid_vm::{Outcome, Vm};
 
 const BIG_DEX: &str = "../../../android-2.0-aosp/cts/tools/dex-tools/dex/classes.dex";
 
@@ -10,7 +10,7 @@ fn load() -> (DexFile, Vm) {
     (dex, vm)
 }
 fn tmp_path(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("android2rust_{}_{}", std::process::id(), name))
+    std::env::temp_dir().join(format!("asteroid_{}_{}", std::process::id(), name))
 }
 fn invoke35(opcode: u16, method: u16, regs: &[u16]) -> Vec<u16> {
     let count = regs.len() as u16;
@@ -150,7 +150,7 @@ fn missing_input_file_raises_catchable_file_not_found() {
         line_table: Vec::new(),
         debug_file: None,
     };
-    let bad = vm.alloc_string("/nonexistent_dir_android2rust_xyz/nope.txt");
+    let bad = vm.alloc_string("/nonexistent_dir_asteroid_xyz/nope.txt");
     match vm.execute_code(&c, &[bad]).unwrap() {
         Outcome::ReturnObject(h) => {
             assert_eq!(vm.object_class(h), Some("Ljava/io/FileNotFoundException;"))
@@ -376,7 +376,7 @@ fn arraylist_iterator_and_entry_set_iteration() {
     assert_eq!(
         vm.call_instance(it, "next", "()Ljava/lang/Object;", &[it])
             .unwrap_err(),
-        android2_vm::VmError::NoSuchElement
+        asteroid_vm::VmError::NoSuchElement
     );
 
     // HashMap entrySet iteration with getKey/getValue on each entry.
@@ -1039,4 +1039,160 @@ fn file_bootstrap_additional_methods() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn baos_write_byte_array_and_protected_buf_count() {
+    // BouncyCastle's HandshakeMessage extends ByteArrayOutputStream and
+    // manipulates the protected buf/count fields directly: it writes
+    // the message type, bumps count by 3 to reserve the length, then
+    // writes the body and reads count-4. write(byte[]) must append the
+    // whole array (not one byte), and count must stay in sync.
+    let (_dex, mut vm) = load();
+    let baos = vm.alloc_object("Ljava/io/ByteArrayOutputStream;").unwrap();
+    vm.call_instance(baos, "<init>", "(I)V", &[baos, 64]).unwrap();
+    vm.call_instance(baos, "write", "(I)V", &[baos, 1]).unwrap();
+    // Reserve 3 length bytes like HandshakeMessage: count += 3.
+    let count_field = asteroid_dex::FieldRef {
+        class_type: "Ljava/io/ByteArrayOutputStream;".into(),
+        name: "count".into(),
+        field_type: "I".into(),
+    };
+    vm.set_field(baos, &count_field, 4).unwrap();
+    let body = vm.alloc_array("[B", 3).unwrap();
+    for (i, b) in [9u64, 8, 7].iter().enumerate() {
+        vm.array_set_at(body, i, *b).unwrap();
+    }
+    vm.call_instance(baos, "write", "([B)V", &[baos, body]).unwrap();
+    assert_eq!(
+        vm.call_instance(baos, "size", "()I", &[baos]).unwrap(),
+        Outcome::ReturnInt(7)
+    );
+    let out = match vm.call_instance(baos, "toByteArray", "()[B", &[baos]).unwrap() {
+        Outcome::ReturnObject(h) => h,
+        other => panic!("toByteArray: {other:?}"),
+    };
+    let bytes: Vec<u8> = (0..7)
+        .map(|i| vm.array_get_at(out, i).unwrap() as u8)
+        .collect();
+    assert_eq!(bytes, vec![1, 0, 0, 0, 9, 8, 7]);
+}
+
+#[test]
+fn buffered_input_reads_wrapped_stream_lazily_and_keeps_unread_bytes() {
+    // A FilterInputStream, like a DEX-defined stream, has a virtual
+    // read implementation rather than an in-memory InputStream payload.
+    let mut vm = Vm::empty();
+    let bytes = vm.alloc_array("[B", 5).unwrap();
+    for (i, b) in [255u64, 1, 2, 3, 4].into_iter().enumerate() {
+        vm.array_set_at(bytes, i, b).unwrap();
+    }
+    let source = vm.alloc_object("Ljava/io/ByteArrayInputStream;").unwrap();
+    vm.call_instance(source, "<init>", "([B)V", &[source, bytes])
+        .unwrap();
+    let filter = vm.alloc_object("Ljava/io/FilterInputStream;").unwrap();
+    vm.call_instance(
+        filter,
+        "<init>",
+        "(Ljava/io/InputStream;)V",
+        &[filter, source],
+    )
+    .unwrap();
+    let bis = vm.alloc_object("Ljava/io/BufferedInputStream;").unwrap();
+    vm.call_instance(
+        bis,
+        "<init>",
+        "(Ljava/io/InputStream;I)V",
+        &[bis, filter, 3],
+    )
+    .unwrap();
+    assert_eq!(
+        vm.call_instance(source, "available", "()I", &[source])
+            .unwrap(),
+        Outcome::ReturnInt(5)
+    );
+    assert_eq!(
+        vm.call_instance(bis, "read", "()I", &[bis]).unwrap(),
+        Outcome::ReturnInt(255)
+    );
+    assert_eq!(
+        vm.call_instance(source, "available", "()I", &[source])
+            .unwrap(),
+        Outcome::ReturnInt(2)
+    );
+    assert_eq!(
+        vm.call_instance(bis, "available", "()I", &[bis]).unwrap(),
+        Outcome::ReturnInt(4)
+    );
+    assert_eq!(
+        vm.call_instance(bis, "markSupported", "()Z", &[bis])
+            .unwrap(),
+        Outcome::ReturnInt(0)
+    );
+    assert!(vm.call_instance(bis, "reset", "()V", &[bis]).is_err());
+    let out = vm.alloc_array("[B", 6).unwrap();
+    assert_eq!(
+        vm.call_instance(bis, "read", "([BII)I", &[bis, out, 1, 4])
+            .unwrap(),
+        Outcome::ReturnInt(4)
+    );
+    let got: Vec<_> = (0..6).map(|i| vm.array_get_at(out, i).unwrap()).collect();
+    assert_eq!(got, [0, 1, 2, 3, 4, 0]);
+    assert_eq!(
+        vm.call_instance(bis, "read", "([BII)I", &[bis, out, 0, 0])
+            .unwrap(),
+        Outcome::ReturnInt(0)
+    );
+    assert_eq!(
+        vm.call_instance(bis, "read", "([B)I", &[bis, out]).unwrap(),
+        Outcome::ReturnInt(-1)
+    );
+    vm.call_instance(bis, "close", "()V", &[bis]).unwrap();
+    assert!(vm.call_instance(bis, "read", "()I", &[bis]).is_err());
+}
+
+#[test]
+fn buffered_output_flush_propagates_through_nested_streams() {
+    let mut vm = Vm::empty();
+    let sink = vm.alloc_object("Ljava/io/ByteArrayOutputStream;").unwrap();
+    vm.call_instance(sink, "<init>", "()V", &[sink]).unwrap();
+    let mut outer = sink;
+    for _ in 0..2 {
+        let stream = vm.alloc_object("Ljava/io/BufferedOutputStream;").unwrap();
+        vm.call_instance(
+            stream,
+            "<init>",
+            "(Ljava/io/OutputStream;)V",
+            &[stream, outer],
+        )
+        .unwrap();
+        outer = stream;
+    }
+    // Inherit OutputStream.write(byte[]) and dispatch to the actual
+    // stream's write(byte[], offset, count), also used by DEX streams.
+    let bytes = vm.alloc_array("[B", 2).unwrap();
+    vm.call_instance(outer, "write", "([B)V", &[outer, bytes])
+        .unwrap();
+    vm.call_instance(outer, "flush", "()V", &[outer]).unwrap();
+    assert_eq!(
+        vm.call_instance(sink, "size", "()I", &[sink]).unwrap(),
+        Outcome::ReturnInt(2)
+    );
+}
+
+#[test]
+fn socket_timeout_stays_within_ui_budget() {
+    let mut vm = Vm::empty();
+    let socket = vm.alloc_object("Ljava/net/Socket;").unwrap();
+    vm.call_instance(socket, "<init>", "()V", &[socket])
+        .unwrap();
+    for (requested, actual) in [(12_000, 5000), (0, 5000), (750, 750)] {
+        vm.call_instance(socket, "setSoTimeout", "(I)V", &[socket, requested])
+            .unwrap();
+        assert_eq!(
+            vm.call_instance(socket, "getSoTimeout", "()I", &[socket])
+                .unwrap(),
+            Outcome::ReturnInt(actual)
+        );
+    }
 }

@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- La pantalla de bloqueo, con quien llama donde iba el reloj. Al coger, las
+     pestañas dejan sitio a los botones de la llamada. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:orientation="vertical"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <TextView
+        android:id="@+id/carrier"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="right"
+        android:layout_marginTop="8dip"
+        android:layout_marginRight="16dip"
+        android:singleLine="true"
+        android:textColor="@color/on_call"
+        android:textAppearance="@style/TextAppearance.Carrier" />
+
+    <es.raul.asteroid.bloqueo.MorphView
+        android:id="@+id/shape"
+        android:layout_width="240dip"
+        android:layout_height="240dip"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginTop="32dip" />
+
+    <TextView
+        android:id="@+id/caller"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dip"
+        android:gravity="center_horizontal"
+        android:layout_marginLeft="24dip"
+        android:layout_marginRight="24dip"
+        android:maxLines="2"
+        android:ellipsize="end"
+        android:textAppearance="@style/TextAppearance.Caller" />
+
+    <TextView
+        android:id="@+id/call_state"
+        android:layout_width="match_parent"
+        android:gravity="center_horizontal"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dip"
+        android:textColor="@color/on_call"
+        android:textAppearance="@style/TextAppearance.Body" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="0dip"
+        android:layout_weight="1" />
+
+    <es.raul.asteroid.bloqueo.SlidingTab
+        android:id="@+id/tab_selector"
+        android:orientation="horizontal"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="80dip" />
+
+    <LinearLayout
+        android:id="@+id/keypad"
+        android:orientation="vertical"
+        android:layout_width="288dip"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginBottom="16dip"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/controls"
+        android:orientation="horizontal"
+        android:layout_width="match_parent"
+        android:layout_height="96dip"
+        android:layout_marginLeft="12dip"
+        android:layout_marginRight="12dip"
+        android:visibility="gone" />
+
+    <es.raul.asteroid.bloqueo.CallButton
+        android:id="@+id/end"
+        android:layout_width="168dip"
+        android:layout_height="72dip"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginTop="16dip"
+        android:layout_marginBottom="32dip"
+        android:visibility="gone" />
+
+</LinearLayout>

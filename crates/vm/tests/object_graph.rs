@@ -1,5 +1,5 @@
-use android2_dex::{ClassData, ClassDef, DexFile, EncodedField, FieldRef, Header};
-use android2_vm::Vm;
+use asteroid_dex::{ClassData, ClassDef, DexFile, EncodedField, FieldRef, Header};
+use asteroid_vm::Vm;
 
 fn holder_dex() -> DexFile {
     DexFile {
@@ -22,15 +22,15 @@ fn holder_dex() -> DexFile {
             data_size: 0,
             data_off: 0,
         },
-        strings: Vec::new(),
-        types: vec!["Ljava/lang/Object;".into(), "LHolder;".into(), "[I".into()],
-        protos: Vec::new(),
+        strings: Default::default(),
+        types: vec!["Ljava/lang/Object;".into(), "LHolder;".into(), "[I".into()].into(),
+        protos: Default::default(),
         fields: vec![FieldRef {
             class_type: "LHolder;".into(),
             field_type: "[I".into(),
             name: "value".into(),
-        }],
-        methods: Vec::new(),
+        }].into(),
+        methods: Default::default(),
         classes: vec![ClassDef {
             class_descriptor: "LHolder;".into(),
             access_flags: 0x0001,
@@ -48,7 +48,9 @@ fn holder_dex() -> DexFile {
                 virtual_methods: Vec::new(),
             }),
             static_values_off: 0,
-        }],
+                static_values: Vec::new(),
+        }].into(),
+        raw: None,
     }
 }
 

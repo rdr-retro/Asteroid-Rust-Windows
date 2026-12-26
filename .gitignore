@@ -12,3 +12,7 @@ rpi-image/artifacts/
 rpi-image/rootfs/init
 rpi-image/rootfs/sbin/
 rpi-image/rootfs/system/
+# Clave privada que firma las actualizaciones: nunca se sube.
+/clave OTA*
+*.pk8
+# En el repositorio Windows los recursos de AOSP se incluyen para compilar sin descargas.

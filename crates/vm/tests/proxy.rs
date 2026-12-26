@@ -1,4 +1,4 @@
-use android2_vm::{Outcome, Vm, VmError};
+use asteroid_vm::{Outcome, Vm, VmError};
 
 #[test]
 fn proxy_new_proxy_instance() {
@@ -18,7 +18,7 @@ fn proxy_new_proxy_instance() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(h) => assert_ne!(h, 0),
+        asteroid_vm::Outcome::ReturnObject(h) => assert_ne!(h, 0),
         other => panic!("expected object handle, got {:?}", other),
     }
 }
@@ -36,7 +36,7 @@ fn proxy_get_invocation_handler() {
         &[loader, interfaces, handler],
     );
     let proxy = match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(h) => h,
+        asteroid_vm::Outcome::ReturnObject(h) => h,
         other => panic!("expected object handle, got {:?}", other),
     };
     let result = vm.call_static_sig(
@@ -51,7 +51,7 @@ fn proxy_get_invocation_handler() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(h) => assert_eq!(h, handler),
+        asteroid_vm::Outcome::ReturnObject(h) => assert_eq!(h, handler),
         other => panic!("expected handler handle, got {:?}", other),
     }
 }
@@ -70,7 +70,7 @@ fn invocation_handler_invoke_returns_null() {
     );
     assert!(result.is_ok(), "invoke should not fail: {:?}", result);
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(0) => {}
+        asteroid_vm::Outcome::ReturnObject(0) => {}
         other => panic!("expected null, got {:?}", other),
     }
 }
@@ -86,7 +86,7 @@ fn package_get_name() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(_) => {}
+        asteroid_vm::Outcome::ReturnObject(_) => {}
         other => panic!("expected object handle, got {:?}", other),
     }
 }
@@ -107,7 +107,7 @@ fn package_get_specification_version() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(_) => {}
+        asteroid_vm::Outcome::ReturnObject(_) => {}
         other => panic!("expected object handle, got {:?}", other),
     }
 }
@@ -128,7 +128,7 @@ fn package_get_implementation_version() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(_) => {}
+        asteroid_vm::Outcome::ReturnObject(_) => {}
         other => panic!("expected object handle, got {:?}", other),
     }
 }
@@ -150,7 +150,7 @@ fn security_manager_check_permission() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnVoid => {}
+        asteroid_vm::Outcome::ReturnVoid => {}
         other => panic!("expected void, got {:?}", other),
     }
 }
@@ -172,7 +172,7 @@ fn class_loader_load_class() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(_) => {}
+        asteroid_vm::Outcome::ReturnObject(_) => {}
         other => panic!("expected object handle, got {:?}", other),
     }
 }
@@ -188,7 +188,7 @@ fn class_loader_get_parent() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(_) => {}
+        asteroid_vm::Outcome::ReturnObject(_) => {}
         other => panic!("expected object handle, got {:?}", other),
     }
 }
@@ -204,7 +204,7 @@ fn process_builder_start() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnObject(_) => {}
+        asteroid_vm::Outcome::ReturnObject(_) => {}
         other => panic!("expected object handle, got {:?}", other),
     }
 }
@@ -226,7 +226,7 @@ fn runtime_permission_implies() {
         result
     );
     match result.unwrap() {
-        android2_vm::Outcome::ReturnInt(1) => {}
+        asteroid_vm::Outcome::ReturnInt(1) => {}
         other => panic!("expected 1 (true), got {:?}", other),
     }
 }
@@ -238,7 +238,7 @@ fn shutdown_run() {
     let result = vm.call_instance(hook, "run", "()V", &[hook]);
     assert!(result.is_ok(), "Shutdown.run should not fail: {:?}", result);
     match result.unwrap() {
-        android2_vm::Outcome::ReturnVoid => {}
+        asteroid_vm::Outcome::ReturnVoid => {}
         other => panic!("expected void, got {:?}", other),
     }
 }
@@ -1132,7 +1132,8 @@ fn arrays_fill_range() {
     assert_eq!(arr_to_str(&mut vm, "[I", a), "[0, 7, 7, 7, 0]");
     // long range fill with wide value
     let la = vm.alloc_array("[J", 4).unwrap();
-    vm.call_static_sig("Ljava/util/Arrays;", "fill", "([JJII)V", &[la, 0, 3, 42])
+    // fill(long[] a, int from, int to, long val): the wide value is last.
+    vm.call_static_sig("Ljava/util/Arrays;", "fill", "([JIIJ)V", &[la, 0, 3, 42, 0])
         .unwrap();
     assert_eq!(arr_to_str(&mut vm, "[J", la), "[42, 42, 42, 0]");
     // Object range fill
@@ -1250,7 +1251,7 @@ fn arrays_hash_code_primitives() {
     vm.array_set_at(d, 0, 1.5f64.to_bits()).unwrap();
     let hcd = |vm: &mut Vm, h: u32| -> i32 {
         match vm
-            .call_static_sig("Ljava/util/Arrays;", "hashCode", "([D)D", &[h])
+            .call_static_sig("Ljava/util/Arrays;", "hashCode", "([D)I", &[h])
             .unwrap()
         {
             Outcome::ReturnInt(v) => v,

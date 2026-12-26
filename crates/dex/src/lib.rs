@@ -1,4 +1,4 @@
-//! Minimal parser for the Dalvik DEX file format (version 035, Android 2.0),
+//! Minimal parser for Dalvik DEX (035 Android 2 y 037-041 moderno),
 //! following `dalvik/libdex/DexFile.h` from AOSP `android-2.0_r1`.
 //!
 //! This is the first component of the Rust port: every APK ships a
@@ -6,6 +6,12 @@
 //! exactly as `libdex` does.
 
 use std::fmt;
+use std::sync::Arc;
+
+mod annotations;
+mod lazy;
+pub use annotations::{Annotation, AnnotationValue, ClassAnnotations};
+pub use lazy::{slice_bytes, DexBytes, RawDex, Table};
 
 pub mod opcode;
 
@@ -139,7 +145,7 @@ pub struct CodeItem {
 }
 
 /// `class_def_item` resolved against strings/types.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClassDef {
     pub class_descriptor: String,
     pub access_flags: u32,
@@ -149,6 +155,22 @@ pub struct ClassDef {
     pub annotations_off: u32,
     pub class_data: Option<ClassData>,
     pub static_values_off: u32,
+    /// Decoded `static_values` encoded array, in static-field order.
+    pub static_values: Vec<EncodedValue>,
+}
+
+/// One `encoded_value` from a DEX encoded array (static_values).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EncodedValue {
+    Int(i64),
+    Float(f32),
+    Double(f64),
+    String(String),
+    Type(String),
+    Null,
+    Bool(bool),
+    Array(Vec<EncodedValue>),
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,23 +209,38 @@ impl fmt::Display for DexError {
 }
 impl std::error::Error for DexError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DexFile {
     pub header: Header,
     /// All `string_ids`, decoded from modified UTF-8.
-    pub strings: Vec<String>,
+    pub strings: Table<String>,
     /// Type descriptors (`type_ids`), e.g. `Ljava/lang/String;`.
-    pub types: Vec<String>,
+    pub types: Table<String>,
     /// Resolved `proto_ids`.
-    pub protos: Vec<Proto>,
+    pub protos: Table<Proto>,
     /// Resolved `field_ids`.
-    pub fields: Vec<FieldRef>,
+    pub fields: Table<FieldRef>,
     /// Resolved `method_ids`.
-    pub methods: Vec<MethodRef>,
+    pub methods: Table<MethodRef>,
     /// Resolved `class_defs`.
-    pub classes: Vec<ClassDef>,
+    pub classes: Table<ClassDef>,
+    /// Bytes sin decodificar; `None` en los DEX construidos a mano.
+    pub raw: Option<Arc<RawDex>>,
 }
 
+impl fmt::Debug for DexFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DexFile({} clases, {} métodos)", self.classes.len(), self.methods.len())
+    }
+}
+impl PartialEq for DexFile {
+    fn eq(&self, o: &DexFile) -> bool {
+        self.header == o.header && self.strings == o.strings && self.types == o.types && self.protos == o.protos
+            && self.fields == o.fields && self.methods == o.methods && self.classes == o.classes
+    }
+}
+
+#[inline]
 fn u16le(data: &[u8], off: usize, what: &'static str) -> Result<u16, DexError> {
     let end = off.checked_add(2).ok_or(DexError::TooShort)?;
     let bytes = data
@@ -212,6 +249,7 @@ fn u16le(data: &[u8], off: usize, what: &'static str) -> Result<u16, DexError> {
     Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
+#[inline]
 fn u32le(data: &[u8], off: usize, what: &'static str) -> Result<u32, DexError> {
     let end = off.checked_add(4).ok_or(DexError::TooShort)?;
     let bytes = data
@@ -220,6 +258,7 @@ fn u32le(data: &[u8], off: usize, what: &'static str) -> Result<u32, DexError> {
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+#[inline]
 fn uleb128(data: &[u8], mut pos: usize) -> Result<(u32, usize), DexError> {
     let mut result: u32 = 0;
     let mut shift = 0;
@@ -269,6 +308,9 @@ fn sleb128(data: &[u8], mut pos: usize) -> Result<(i32, usize), DexError> {
 /// supplementary characters appear as CESU-8 surrogate pairs, so we decode
 /// into UTF-16 code units first.
 fn decode_modified_utf8(bytes: &[u8]) -> Result<String, DexError> {
+    if bytes.is_ascii() {
+        return String::from_utf8(bytes.to_vec()).map_err(|_| DexError::InvalidModifiedUtf8);
+    }
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -296,27 +338,106 @@ fn decode_modified_utf8(bytes: &[u8]) -> Result<String, DexError> {
     String::from_utf16(&units).map_err(|_| DexError::InvalidModifiedUtf8)
 }
 
-fn get_string(strings: &[String], idx: u32) -> Result<String, DexError> {
-    strings
-        .get(idx as usize)
-        .cloned()
-        .ok_or(DexError::StringIndexOutOfBounds(idx))
+type Lookup<'a> = &'a dyn Fn(u32) -> Result<String, DexError>;
+
+fn parse_encoded_value(
+    data: &[u8],
+    mut pos: usize,
+    strings: Lookup,
+    types: Lookup,
+) -> Result<(EncodedValue, usize), DexError> {
+    let header = *data.get(pos).ok_or(DexError::Truncated { what: "encoded_value", offset: pos, needed: 1 })?;
+    pos += 1;
+    let ty = header & 0x1f;
+    let arg = (header >> 5) as usize;
+    let size = arg + 1;
+    let bytes = |pos: usize, n: usize| -> Result<&[u8], DexError> {
+        data.get(pos..pos + n).ok_or(DexError::Truncated { what: "encoded_value", offset: pos, needed: n })
+    };
+    let value = match ty {
+        0x00 | 0x02 | 0x03 | 0x04 | 0x06 => {
+            let b = bytes(pos, size)?;
+            let mut v: i64 = 0;
+            for (i, byte) in b.iter().enumerate() { v |= (*byte as i64) << (8 * i); }
+            // Sign-extend except char (0x03).
+            if ty != 0x03 && size < 8 && b[size - 1] & 0x80 != 0 {
+                v |= -1i64 << (8 * size);
+            }
+            pos += size;
+            EncodedValue::Int(v)
+        }
+        0x10 => {
+            let b = bytes(pos, size)?;
+            let mut bits: u32 = 0;
+            for (i, byte) in b.iter().enumerate() { bits |= (*byte as u32) << (8 * (4 - size + i)); }
+            pos += size;
+            EncodedValue::Float(f32::from_bits(bits))
+        }
+        0x11 => {
+            let b = bytes(pos, size)?;
+            let mut bits: u64 = 0;
+            for (i, byte) in b.iter().enumerate() { bits |= (*byte as u64) << (8 * (8 - size + i)); }
+            pos += size;
+            EncodedValue::Double(f64::from_bits(bits))
+        }
+        0x17 => {
+            let b = bytes(pos, size)?;
+            let mut idx: u32 = 0;
+            for (i, byte) in b.iter().enumerate() { idx |= (*byte as u32) << (8 * i); }
+            pos += size;
+            EncodedValue::String(strings(idx)?)
+        }
+        0x18 => {
+            let b = bytes(pos, size)?;
+            let mut idx: u32 = 0;
+            for (i, byte) in b.iter().enumerate() { idx |= (*byte as u32) << (8 * i); }
+            pos += size;
+            EncodedValue::Type(types(idx)?)
+        }
+        0x1c => {
+            let (count, p) = uleb128(data, pos)?;
+            pos = p;
+            let mut items = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let (v, p) = parse_encoded_value(data, pos, strings, types)?;
+                pos = p;
+                items.push(v);
+            }
+            EncodedValue::Array(items)
+        }
+        0x1d => {
+            // encoded_annotation: type_idx, size, name/value pairs.
+            let (_, p) = uleb128(data, pos)?; pos = p;
+            let (count, p) = uleb128(data, pos)?; pos = p;
+            for _ in 0..count {
+                let (_, p) = uleb128(data, pos)?; pos = p;
+                let (_, p) = parse_encoded_value(data, pos, strings, types)?; pos = p;
+            }
+            EncodedValue::Other
+        }
+        0x1e => EncodedValue::Null,
+        0x1f => EncodedValue::Bool(arg != 0),
+        _ => {
+            // field/method/enum indexes and anything else: skip payload.
+            pos += size;
+            EncodedValue::Other
+        }
+    };
+    Ok((value, pos))
 }
 
-fn get_type(types: &[String], idx: u32) -> Result<String, DexError> {
-    types.get(idx as usize).cloned().ok_or(DexError::IndexOutOfBounds {
-        what: "type",
-        index: idx,
-    })
-}
-
-/// `type_list`: u4 size followed by u2 type indexes.
-fn parse_type_list(data: &[u8], off: usize, types: &[String]) -> Result<Vec<String>, DexError> {
-    let size = u32le(data, off, "type_list")?;
-    let mut out = Vec::with_capacity(size as usize);
-    for n in 0..size as usize {
-        let type_idx = u16le(data, off + 4 + n * 2, "type_list")?;
-        out.push(get_type(types, type_idx as u32)?);
+fn parse_encoded_array(
+    data: &[u8],
+    off: usize,
+    strings: Lookup,
+    types: Lookup,
+) -> Result<Vec<EncodedValue>, DexError> {
+    let (count, mut pos) = uleb128(data, off)?;
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (v, p) = parse_encoded_value(data, pos, strings, types)?;
+        pos = p;
+        out.push(v);
     }
     Ok(out)
 }
@@ -483,6 +604,7 @@ fn parse_class_data(
     off: usize,
     num_fields: usize,
     num_methods: usize,
+    with_code: bool,
 ) -> Result<ClassData, DexError> {
     let mut pos = off;
     let (v, p) = uleb128(data, pos)?;
@@ -529,7 +651,7 @@ fn parse_class_data(
                 if idx as usize >= num_methods {
                     return Err(DexError::IndexOutOfBounds { what: "method", index: idx });
                 }
-                let code = if code_off == 0 {
+                let code = if code_off == 0 || !with_code {
                     None
                 } else {
                     Some(parse_code(data, code_off as usize)?)
@@ -548,7 +670,41 @@ fn parse_class_data(
 }
 
 impl DexFile {
+    /// Empty placeholder for metadata-only APK opens (manifest +
+    /// resources without parsing classes.dex yet). Never loaded
+    /// into a VM: the real DEX is parsed before registration.
+    pub fn empty() -> DexFile {
+        DexFile {
+            header: Header {
+                file_size: 0, header_size: 0, endian_tag: 0,
+                string_ids_size: 0, string_ids_off: 0,
+                type_ids_size: 0, type_ids_off: 0,
+                proto_ids_size: 0, proto_ids_off: 0,
+                field_ids_size: 0, field_ids_off: 0,
+                method_ids_size: 0, method_ids_off: 0,
+                class_defs_size: 0, class_defs_off: 0,
+                data_size: 0, data_off: 0,
+            },
+            strings: Table::default(), types: Table::default(), protos: Table::default(),
+            fields: Table::default(), methods: Table::default(), classes: Table::default(), raw: None,
+        }
+    }
+
+    /// Decodifica y valida el DEX entero.
     pub fn parse(data: &[u8]) -> Result<DexFile, DexError> {
+        let dex = DexFile::open(Arc::new(data.to_vec()))?;
+        dex.strings.force_all()?;
+        dex.types.force_all()?;
+        dex.protos.force_all()?;
+        dex.fields.force_all()?;
+        dex.methods.force_all()?;
+        dex.classes.force_all()?;
+        Ok(dex)
+    }
+
+    /// Abre el DEX sin decodificarlo: cada parte se lee al usarla.
+    pub fn open(bytes: DexBytes) -> Result<DexFile, DexError> {
+        let data: &[u8] = (*bytes).as_ref();
         if data.len() < HEADER_SIZE {
             return Err(DexError::TooShort);
         }
@@ -561,7 +717,11 @@ impl DexFile {
             (Some(a), Some(b), Some(c)) => a * 100 + b * 10 + c,
             _ => return Err(DexError::BadMagic),
         };
-        if version != 35 {
+        // 035 = Android 2; 037-041 = DEX moderno (Android 7-17).
+        // La cabecera y tablas base no cambian; call_site/method_handle
+        // se ignoran al parsear y sus opcodes fallan claro al ejecutar
+        // hasta portar invoke-custom/invoke-polymorphic.
+        if !matches!(version, 35 | 37 | 38 | 39 | 40 | 41) {
             return Err(DexError::UnsupportedVersion(version));
         }
         let header = Header {
@@ -590,123 +750,29 @@ impl DexFile {
             return Err(DexError::BadHeaderSize(header.header_size));
         }
 
-        let mut strings = Vec::with_capacity(header.string_ids_size as usize);
-        for n in 0..header.string_ids_size as usize {
-            let off = header.string_ids_off as usize + n * 4;
-            let str_off = u32le(data, off, "string_ids")? as usize;
-            let (_utf16_size, mut pos) = uleb128(data, str_off)?;
-            let start = pos;
-            while pos < data.len() && data[pos] != 0 {
-                pos += 1;
+        for (what, off, size, item) in [
+            ("string_ids", header.string_ids_off, header.string_ids_size, 4u64),
+            ("type_ids", header.type_ids_off, header.type_ids_size, 4),
+            ("proto_ids", header.proto_ids_off, header.proto_ids_size, 12),
+            ("field_ids", header.field_ids_off, header.field_ids_size, 8),
+            ("method_ids", header.method_ids_off, header.method_ids_size, 8),
+            ("class_defs", header.class_defs_off, header.class_defs_size, 32),
+        ] {
+            let needed = size as u64 * item;
+            if size > 0 && off as u64 + needed > data.len() as u64 {
+                return Err(DexError::Truncated { what, offset: off as usize, needed: needed as usize });
             }
-            if pos >= data.len() {
-                return Err(DexError::Truncated {
-                    what: "string_data",
-                    offset: start,
-                    needed: 1,
-                });
-            }
-            strings.push(decode_modified_utf8(&data[start..pos])?);
         }
-
-        let mut types = Vec::with_capacity(header.type_ids_size as usize);
-        for n in 0..header.type_ids_size as usize {
-            let off = header.type_ids_off as usize + n * 4;
-            let descriptor_idx = u32le(data, off, "type_ids")?;
-            let s = strings
-                .get(descriptor_idx as usize)
-                .ok_or(DexError::StringIndexOutOfBounds(descriptor_idx))?;
-            types.push(s.clone());
-        }
-
-        let mut protos = Vec::with_capacity(header.proto_ids_size as usize);
-        for n in 0..header.proto_ids_size as usize {
-            let off = header.proto_ids_off as usize + n * 12;
-            let shorty_idx = u32le(data, off, "proto_ids")?;
-            let return_type_idx = u32le(data, off + 4, "proto_ids")?;
-            let parameters_off = u32le(data, off + 8, "proto_ids")?;
-            let parameters = if parameters_off == 0 {
-                Vec::new()
-            } else {
-                parse_type_list(data, parameters_off as usize, &types)?
-            };
-            protos.push(Proto {
-                shorty: get_string(&strings, shorty_idx)?,
-                return_type: get_type(&types, return_type_idx)?,
-                parameters,
-            });
-        }
-
-        let mut fields = Vec::with_capacity(header.field_ids_size as usize);
-        for n in 0..header.field_ids_size as usize {
-            let off = header.field_ids_off as usize + n * 8;
-            fields.push(FieldRef {
-                class_type: get_type(&types, u16le(data, off, "field_ids")? as u32)?,
-                field_type: get_type(&types, u16le(data, off + 2, "field_ids")? as u32)?,
-                name: get_string(&strings, u32le(data, off + 4, "field_ids")?)?,
-            });
-        }
-
-        let mut methods = Vec::with_capacity(header.method_ids_size as usize);
-        for n in 0..header.method_ids_size as usize {
-            let off = header.method_ids_off as usize + n * 8;
-            let proto_index = u16le(data, off + 2, "method_ids")?;
-            if proto_index as usize >= protos.len() && header.proto_ids_size > 0 {
-                return Err(DexError::IndexOutOfBounds {
-                    what: "proto",
-                    index: proto_index as u32,
-                });
-            }
-            methods.push(MethodRef {
-                class_type: get_type(&types, u16le(data, off, "method_ids")? as u32)?,
-                name: get_string(&strings, u32le(data, off + 4, "method_ids")?)?,
-                proto_index: proto_index as usize,
-            });
-        }
-
-        let mut classes = Vec::with_capacity(header.class_defs_size as usize);
-        for n in 0..header.class_defs_size as usize {
-            let off = header.class_defs_off as usize + n * 32;
-            let class_px = |k: usize| u32le(data, off + k * 4, "class_defs");
-            let superclass_idx = class_px(2)?;
-            let source_file_idx = class_px(4)?;
-            let interfaces_off = class_px(3)?;
-            let class_data_off = class_px(6)?;
-            let interfaces = if interfaces_off == 0 {
-                Vec::new()
-            } else {
-                parse_type_list(data, interfaces_off as usize, &types)?
-            };
-            let class_data = if class_data_off == 0 {
-                None
-            } else {
-                Some(parse_class_data(
-                    data,
-                    class_data_off as usize,
-                    fields.len(),
-                    methods.len(),
-                )?)
-            };
-            classes.push(ClassDef {
-                class_descriptor: get_type(&types, class_px(0)?)?,
-                access_flags: class_px(1)?,
-                superclass: if superclass_idx == NO_INDEX {
-                    None
-                } else {
-                    Some(get_type(&types, superclass_idx)?)
-                },
-                interfaces,
-                source_file: if source_file_idx == NO_INDEX {
-                    None
-                } else {
-                    Some(get_string(&strings, source_file_idx)?)
-                },
-                annotations_off: class_px(5)?,
-                class_data,
-                static_values_off: class_px(7)?,
-            });
-        }
-
-        Ok(DexFile { header, strings, types, protos, fields, methods, classes })
+        let raw = RawDex::new(header.clone(), bytes);
+        Ok(DexFile {
+            strings: Table::lazy(&raw, header.string_ids_size, RawDex::string),
+            types: Table::lazy(&raw, header.type_ids_size, RawDex::ty),
+            protos: Table::lazy(&raw, header.proto_ids_size, RawDex::proto),
+            fields: Table::lazy(&raw, header.field_ids_size, RawDex::field),
+            methods: Table::lazy(&raw, header.method_ids_size, RawDex::method),
+            classes: Table::lazy(&raw, header.class_defs_size, |r, n| r.class(n, true)),
+            header,
+            raw: Some(raw),
+        })
     }
 }

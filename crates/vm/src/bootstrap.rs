@@ -115,6 +115,9 @@ impl Vm {
                 native_method("<init>", "(Ljava/lang/String;I)V", NativeFn::EnumInit),
                 native_method("name", "()Ljava/lang/String;", NativeFn::EnumName),
                 native_method("ordinal", "()I", NativeFn::EnumOrdinal),
+                native_method("compareTo", "(Ljava/lang/Enum;)I", NativeFn::EnumOrdinal),
+                native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::EnumOrdinal),
+                native_method("getDeclaringClass", "()Ljava/lang/Class;", NativeFn::EnumOrdinal),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::EnumToString),
                 native_method(
                     "valueOf",
@@ -140,6 +143,7 @@ impl Vm {
                 native_method("indexOf", "(CI)I", NativeFn::StringIndexOf),
                 native_method("substring", "(I)Ljava/lang/String;", NativeFn::StringSubstring),
                 native_method("substring", "(II)Ljava/lang/String;", NativeFn::StringSubstring),
+                native_method("subSequence", "(II)Ljava/lang/CharSequence;", NativeFn::StringSubstring),
                 native_method("codePointAt", "(I)I", NativeFn::StringCodePointFn),
                 native_method("codePointBefore", "(I)I", NativeFn::StringCodePointFn),
                 native_method("codePointCount", "(II)I", NativeFn::StringCodePointFn),
@@ -148,13 +152,20 @@ impl Vm {
                 native_method("toString", "()Ljava/lang/String;", NativeFn::StringToString),
                 native_method("<init>", "([B)V", NativeFn::StringInitBytes),
                 native_method("<init>", "([BII)V", NativeFn::StringInitBytes),
+                native_method("<init>", "([BIII)V", NativeFn::StringInitBytes),
                 native_method("<init>", "([BIILjava/lang/String;)V", NativeFn::StringInitBytes),
+                native_method("<init>", "([BLjava/lang/String;)V", NativeFn::StringInitBytes),
+                native_method("<init>", "([BLjava/nio/charset/Charset;)V", NativeFn::StringInitBytes),
+                native_method("<init>", "([BIILjava/nio/charset/Charset;)V", NativeFn::StringInitBytes),
                 native_method("<init>", "([C)V", NativeFn::StringInitChars),
+                native_method("<init>", "([III)V", NativeFn::StringInitChars),
+                native_method("<init>", "()V", NativeFn::StringInitString),
                 native_method("<init>", "(Ljava/lang/String;)V", NativeFn::StringInitString),
                 native_method("<init>", "([CII)V", NativeFn::StringInitChars),
                 native_method("getChars", "(II[CI)V", NativeFn::StringGetChars),
                 native_method("getBytes", "()[B", NativeFn::StringGetBytes),
                 native_method("getBytes", "(Ljava/lang/String;)[B", NativeFn::StringGetBytes),
+                native_method("getBytes", "(Ljava/nio/charset/Charset;)[B", NativeFn::StringGetBytes),
                 native_method("lastIndexOf", "(CI)I", NativeFn::StringLastIndexOf),
                 native_method("lastIndexOf", "(I)I", NativeFn::StringLastIndexOf),
                 native_method("lastIndexOf", "(II)I", NativeFn::StringLastIndexOf),
@@ -204,6 +215,7 @@ impl Vm {
                 native_method("split", "(Ljava/lang/String;)[Ljava/lang/String;", NativeFn::StringSplit),
                 native_method("split", "(Ljava/lang/String;I)[Ljava/lang/String;", NativeFn::StringSplit),
                 native_method("replaceAll", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", NativeFn::StringReplaceAll),
+                native_method("replaceFirst", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", NativeFn::StringReplaceAll),
                 native_method("matches", "(Ljava/lang/String;)Z", NativeFn::StringMatches),
                 native_method("regionMatches", "(ILjava/lang/String;II)Z", NativeFn::StringRegionMatches),
                 native_method("regionMatches", "(ZILjava/lang/String;II)Z", NativeFn::StringRegionMatches),
@@ -234,7 +246,9 @@ impl Vm {
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "()V", NativeFn::StringBuilderInit),
+                native_method("<init>", "(I)V", NativeFn::StringBuilderInit),
                 native_method("<init>", "(Ljava/lang/String;)V", NativeFn::StringBuilderInit),
+                native_method("<init>", "(Ljava/lang/CharSequence;)V", NativeFn::StringBuilderInit),
                 native_method("append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", NativeFn::StringBuilderAppend),
                 native_method("append", "(C)Ljava/lang/StringBuilder;", NativeFn::StringBuilderAppendChar),
                 native_method("append", "(I)Ljava/lang/StringBuilder;", NativeFn::StringBuilderAppendInt),
@@ -272,6 +286,16 @@ impl Vm {
                 native_method("getChars", "(II[CI)V", NativeFn::StringBuilderGetChars),
                 native_method("indexOf", "(Ljava/lang/String;)I", NativeFn::StringBuilderIndexOf),
                 native_method("indexOf", "(Ljava/lang/String;I)I", NativeFn::StringBuilderIndexOf),
+                native_method("lastIndexOf", "(Ljava/lang/String;)I", NativeFn::StringBuilderLastIndexOf),
+                native_method("lastIndexOf", "(Ljava/lang/String;I)I", NativeFn::StringBuilderLastIndexOf),
+                native_method("replace", "(IILjava/lang/String;)Ljava/lang/StringBuffer;", NativeFn::StringBuilderReplace),
+                native_method("capacity", "()I", NativeFn::StringBuilderCapacity),
+                native_method("trimToSize", "()V", NativeFn::StringBuilderEnsureCapacity),
+                native_method("lastIndexOf", "(Ljava/lang/String;)I", NativeFn::StringBuilderLastIndexOf),
+                native_method("lastIndexOf", "(Ljava/lang/String;I)I", NativeFn::StringBuilderLastIndexOf),
+                native_method("replace", "(IILjava/lang/String;)Ljava/lang/StringBuilder;", NativeFn::StringBuilderReplace),
+                native_method("capacity", "()I", NativeFn::StringBuilderCapacity),
+                native_method("trimToSize", "()V", NativeFn::StringBuilderEnsureCapacity),
             ],
         });
         self.classes.insert("Ljava/lang/StringBuffer;".into(), ClassInfo {
@@ -281,7 +305,9 @@ impl Vm {
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "()V", NativeFn::StringBuilderInit),
+                native_method("<init>", "(I)V", NativeFn::StringBuilderInit),
                 native_method("<init>", "(Ljava/lang/String;)V", NativeFn::StringBuilderInit),
+                native_method("<init>", "(Ljava/lang/CharSequence;)V", NativeFn::StringBuilderInit),
                 native_method("append", "(Ljava/lang/String;)Ljava/lang/StringBuffer;", NativeFn::StringBuilderAppend),
                 native_method("append", "(Ljava/lang/CharSequence;)Ljava/lang/StringBuffer;", NativeFn::StringBuilderAppendObject),
                 native_method("append", "(Ljava/lang/Object;)Ljava/lang/StringBuffer;", NativeFn::StringBuilderAppendObject),
@@ -319,6 +345,11 @@ impl Vm {
                 native_method("getChars", "(II[CI)V", NativeFn::StringBuilderGetChars),
                 native_method("indexOf", "(Ljava/lang/String;)I", NativeFn::StringBuilderIndexOf),
                 native_method("indexOf", "(Ljava/lang/String;I)I", NativeFn::StringBuilderIndexOf),
+                native_method("lastIndexOf", "(Ljava/lang/String;)I", NativeFn::StringBuilderLastIndexOf),
+                native_method("lastIndexOf", "(Ljava/lang/String;I)I", NativeFn::StringBuilderLastIndexOf),
+                native_method("replace", "(IILjava/lang/String;)Ljava/lang/StringBuffer;", NativeFn::StringBuilderReplace),
+                native_method("capacity", "()I", NativeFn::StringBuilderCapacity),
+                native_method("trimToSize", "()V", NativeFn::StringBuilderEnsureCapacity),
             ],
         });
         self.classes.insert("Ljava/lang/Character;".into(), ClassInfo {
@@ -369,6 +400,7 @@ impl Vm {
                 native_method("toString", "(C)Ljava/lang/String;", NativeFn::CharacterFn),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::CharacterFn),
                 native_method("hashCode", "()I", NativeFn::CharacterFn),
+                native_method("hashCode", "(C)I", NativeFn::BoxedStaticHashCode),
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::CharacterFn),
                 native_method("isLetter", "(C)Z", NativeFn::CharacterFn),
                 native_method("isLetterOrDigit", "(C)Z", NativeFn::CharacterFn),
@@ -380,6 +412,7 @@ impl Vm {
                 native_method("toUpperCase", "(C)C", NativeFn::CharacterFn),
                 native_method("toTitleCase", "(C)C", NativeFn::CharacterFn),
                 native_method("digit", "(CI)I", NativeFn::CharacterFn),
+                native_method("digit", "(II)I", NativeFn::CharacterFn),
                 native_method("forDigit", "(II)C", NativeFn::CharacterFn),
                 native_method("getNumericValue", "(C)I", NativeFn::CharacterFn),
                 native_method("highSurrogate", "(I)I", NativeFn::CharacterFn),
@@ -396,6 +429,27 @@ impl Vm {
                 native_method("codePointCount", "([CII)I", NativeFn::CharacterFn),
                 native_method("offsetByCodePoints", "([CII)I", NativeFn::CharacterFn),
                 native_method("getType", "(C)I", NativeFn::CharacterFn),
+                native_method("getType", "(I)I", NativeFn::CharacterFn),
+                native_method("isLetter", "(I)Z", NativeFn::CharacterFn),
+                native_method("isLetterOrDigit", "(I)Z", NativeFn::CharacterFn),
+                native_method("isDigit", "(I)Z", NativeFn::CharacterFn),
+                native_method("isWhitespace", "(I)Z", NativeFn::CharacterFn),
+                native_method("isSpaceChar", "(I)Z", NativeFn::CharacterFn),
+                native_method("isSpaceChar", "(C)Z", NativeFn::CharacterFn),
+                native_method("isLowerCase", "(I)Z", NativeFn::CharacterFn),
+                native_method("isUpperCase", "(I)Z", NativeFn::CharacterFn),
+                native_method("isTitleCase", "(I)Z", NativeFn::CharacterFn),
+                native_method("isTitleCase", "(C)Z", NativeFn::CharacterFn),
+                native_method("isDefined", "(I)Z", NativeFn::CharacterFn),
+                native_method("isDefined", "(C)Z", NativeFn::CharacterFn),
+                native_method("toLowerCase", "(I)I", NativeFn::CharacterFn),
+                native_method("toUpperCase", "(I)I", NativeFn::CharacterFn),
+                native_method("toTitleCase", "(I)I", NativeFn::CharacterFn),
+                native_method("getNumericValue", "(I)I", NativeFn::CharacterFn),
+                native_method("charCount", "(I)I", NativeFn::CharacterFn),
+                native_method("isValidCodePoint", "(I)Z", NativeFn::CharacterFn),
+                native_method("isBmpCodePoint", "(I)Z", NativeFn::CharacterFn),
+                native_method("toChars", "(I)[C", NativeFn::CharacterFn),
             ],
         });
         self.classes.insert("Ljava/util/Optional;".into(), ClassInfo {
@@ -470,7 +524,7 @@ impl Vm {
         }
         let char_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("C".into()),
             marked: false,
         });
@@ -540,6 +594,7 @@ impl Vm {
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::BoxedCompareTo),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::BoxedEquals),
                 native_method("hashCode", "()I", NativeFn::BoxedHashCode),
+                native_method("hashCode", "(I)I", NativeFn::BoxedStaticHashCode),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::BoxedInstanceToString),
             ],
         });
@@ -551,7 +606,7 @@ impl Vm {
         }
         let int_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("I".into()),
             marked: false,
         });
@@ -622,6 +677,7 @@ impl Vm {
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::BoxedCompareTo),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::BoxedEquals),
                 native_method("hashCode", "()I", NativeFn::BoxedHashCode),
+                native_method("hashCode", "(J)I", NativeFn::BoxedStaticHashCode),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::BoxedInstanceToString),
             ],
         });
@@ -639,7 +695,7 @@ impl Vm {
         );
         let long_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("J".into()),
             marked: false,
         });
@@ -668,13 +724,14 @@ impl Vm {
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::BoxedCompareTo),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::BoxedEquals),
                 native_method("hashCode", "()I", NativeFn::BoxedHashCode),
+                native_method("hashCode", "(Z)I", NativeFn::BoxedStaticHashCode),
                 native_method("toString", "(Z)Ljava/lang/String;", NativeFn::BooleanToStringStatic),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::BoxedInstanceToString),
             ],
         });
         let bool_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("Z".into()),
             marked: false,
         });
@@ -703,19 +760,24 @@ impl Vm {
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::BoxedCompareTo),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::BoxedEquals),
                 native_method("hashCode", "()I", NativeFn::BoxedHashCode),
+                native_method("hashCode", "(F)I", NativeFn::BoxedStaticHashCode),
                 native_method("parseFloat", "(Ljava/lang/String;)F", NativeFn::FloatParseFloat),
                 native_method("floatToIntBits", "(F)I", NativeFn::FloatDoubleBitsFn),
                 native_method("floatToRawIntBits", "(F)I", NativeFn::FloatDoubleBitsFn),
                 native_method("intBitsToFloat", "(I)F", NativeFn::FloatDoubleBitsFn),
                 native_method("isNaN", "(F)Z", NativeFn::FloatDoubleBitsFn),
                 native_method("isInfinite", "(F)Z", NativeFn::FloatDoubleBitsFn),
+                native_method("compare", "(FF)I", NativeFn::FloatDoubleBitsFn),
+                native_method("min", "(FF)F", NativeFn::FloatDoubleBitsFn),
+                native_method("max", "(FF)F", NativeFn::FloatDoubleBitsFn),
+                native_method("sum", "(FF)F", NativeFn::FloatDoubleBitsFn),
                 native_method("toString", "(F)Ljava/lang/String;", NativeFn::BoxedStaticToString),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::BoxedInstanceToString),
             ],
         });
         let float_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("F".into()),
             marked: false,
         });
@@ -744,19 +806,24 @@ impl Vm {
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::BoxedCompareTo),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::BoxedEquals),
                 native_method("hashCode", "()I", NativeFn::BoxedHashCode),
+                native_method("hashCode", "(D)I", NativeFn::BoxedStaticHashCode),
                 native_method("parseDouble", "(Ljava/lang/String;)D", NativeFn::DoubleParseDouble),
                 native_method("doubleToLongBits", "(D)J", NativeFn::FloatDoubleBitsFn),
                 native_method("doubleToRawLongBits", "(D)J", NativeFn::FloatDoubleBitsFn),
                 native_method("longBitsToDouble", "(J)D", NativeFn::FloatDoubleBitsFn),
                 native_method("isNaN", "(D)Z", NativeFn::FloatDoubleBitsFn),
                 native_method("isInfinite", "(D)Z", NativeFn::FloatDoubleBitsFn),
+                native_method("compare", "(DD)I", NativeFn::FloatDoubleBitsFn),
+                native_method("min", "(DD)D", NativeFn::FloatDoubleBitsFn),
+                native_method("max", "(DD)D", NativeFn::FloatDoubleBitsFn),
+                native_method("sum", "(DD)D", NativeFn::FloatDoubleBitsFn),
                 native_method("toString", "(D)Ljava/lang/String;", NativeFn::BoxedStaticToString),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::BoxedInstanceToString),
             ],
         });
         let double_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("D".into()),
             marked: false,
         });
@@ -988,6 +1055,7 @@ impl Vm {
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::BoxedCompareTo),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::BoxedEquals),
                 native_method("hashCode", "()I", NativeFn::BoxedHashCode),
+                native_method("hashCode", "(B)I", NativeFn::BoxedStaticHashCode),
                 native_method("toString", "(B)Ljava/lang/String;", NativeFn::BoxedStaticToString),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::BoxedInstanceToString),
             ],
@@ -1004,7 +1072,7 @@ impl Vm {
         }
         let byte_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("B".into()),
             marked: false,
         });
@@ -1042,6 +1110,7 @@ impl Vm {
                 native_method("compareTo", "(Ljava/lang/Object;)I", NativeFn::BoxedCompareTo),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::BoxedEquals),
                 native_method("hashCode", "()I", NativeFn::BoxedHashCode),
+                native_method("hashCode", "(S)I", NativeFn::BoxedStaticHashCode),
                 native_method("toString", "(S)Ljava/lang/String;", NativeFn::BoxedStaticToString),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::BoxedInstanceToString),
             ],
@@ -1058,7 +1127,7 @@ impl Vm {
         }
         let short_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("S".into()),
             marked: false,
         });
@@ -1078,7 +1147,7 @@ impl Vm {
         });
         let void_type = self.push_object(Object {
             class: "Ljava/lang/Class;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::ClassObject("V".into()),
             marked: false,
         });
@@ -1120,6 +1189,11 @@ impl Vm {
                 ),
                 native_method("getMessage", "()Ljava/lang/String;", NativeFn::ThrowableFn),
                 native_method("getCause", "()Ljava/lang/Throwable;", NativeFn::ThrowableFn),
+                native_method("getLocalizedMessage", "()Ljava/lang/String;", NativeFn::ThrowableFn),
+                native_method("initCause", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;", NativeFn::ThrowableFn),
+                native_method("setStackTrace", "([Ljava/lang/StackTraceElement;)V", NativeFn::ThrowableFn),
+                native_method("addSuppressed", "(Ljava/lang/Throwable;)V", NativeFn::ThrowableFn),
+                native_method("getSuppressed", "()[Ljava/lang/Throwable;", NativeFn::ThrowableFn),
                 native_method(
                     "getStackTrace",
                     "()[Ljava/lang/StackTraceElement;",
@@ -1178,6 +1252,45 @@ impl Vm {
             ("Ljava/lang/OutOfMemoryError;", "Ljava/lang/Error;"),
             ("Ljava/security/GeneralSecurityException;", "Ljava/lang/Exception;"),
             ("Ljava/security/NoSuchAlgorithmException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljava/lang/InterruptedException;", "Ljava/lang/Exception;"),
+            ("Ljava/io/EOFException;", "Ljava/io/IOException;"),
+            ("Ljava/io/UnsupportedEncodingException;", "Ljava/io/IOException;"),
+            ("Ljava/io/InterruptedIOException;", "Ljava/io/IOException;"),
+            ("Ljava/net/UnknownHostException;", "Ljava/io/IOException;"),
+            ("Ljava/net/SocketException;", "Ljava/io/IOException;"),
+            ("Ljava/net/SocketTimeoutException;", "Ljava/io/InterruptedIOException;"),
+            ("Ljava/net/ConnectException;", "Ljava/net/SocketException;"),
+            ("Ljava/net/MalformedURLException;", "Ljava/io/IOException;"),
+            ("Ljava/net/ProtocolException;", "Ljava/io/IOException;"),
+            ("Ljava/text/ParseException;", "Ljava/lang/Exception;"),
+            ("Ljava/lang/reflect/InvocationTargetException;", "Ljava/lang/Exception;"),
+            ("Ljava/lang/StringIndexOutOfBoundsException;", "Ljava/lang/IndexOutOfBoundsException;"),
+            ("Ljava/lang/IllegalThreadStateException;", "Ljava/lang/IllegalArgumentException;"),
+            ("Ljava/lang/LinkageError;", "Ljava/lang/Error;"),
+            ("Ljava/lang/NoClassDefFoundError;", "Ljava/lang/LinkageError;"),
+            ("Ljava/lang/NoSuchMethodError;", "Ljava/lang/LinkageError;"),
+            ("Ljava/lang/NoSuchFieldError;", "Ljava/lang/LinkageError;"),
+            ("Ljava/lang/AbstractMethodError;", "Ljava/lang/LinkageError;"),
+            ("Ljava/lang/IncompatibleClassChangeError;", "Ljava/lang/LinkageError;"),
+            ("Ljava/lang/UnsatisfiedLinkError;", "Ljava/lang/LinkageError;"),
+            ("Ljava/lang/VerifyError;", "Ljava/lang/LinkageError;"),
+            ("Ljava/lang/InternalError;", "Ljava/lang/Error;"),
+            ("Ljava/util/ConcurrentModificationException;", "Ljava/lang/RuntimeException;"),
+            ("Ljava/util/InputMismatchException;", "Ljava/util/NoSuchElementException;"),
+            ("Ljava/security/InvalidKeyException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljava/security/DigestException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljavax/crypto/NoSuchPaddingException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljavax/crypto/BadPaddingException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljavax/crypto/IllegalBlockSizeException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljava/security/cert/CertificateException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljava/security/cert/CertificateExpiredException;", "Ljava/security/cert/CertificateException;"),
+            ("Ljava/security/cert/CertificateNotYetValidException;", "Ljava/security/cert/CertificateException;"),
+            ("Ljava/security/cert/CertificateEncodingException;", "Ljava/security/cert/CertificateException;"),
+            ("Ljava/security/cert/CertificateParsingException;", "Ljava/security/cert/CertificateException;"),
+            ("Ljava/security/SignatureException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljava/security/NoSuchProviderException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljava/security/InvalidAlgorithmParameterException;", "Ljava/security/GeneralSecurityException;"),
+            ("Ljava/security/KeyStoreException;", "Ljava/security/GeneralSecurityException;"),
         ] {
             self.classes.insert(desc.into(), plain(desc, sup));
         }
@@ -1238,6 +1351,7 @@ impl Vm {
             native_method("isPrimitive", "()Z", NativeFn::ClassReflectFn),
             native_method("getSimpleName", "()Ljava/lang/String;", NativeFn::ClassReflectFn),
             native_method("getClassLoader", "()Ljava/lang/ClassLoader;", NativeFn::ClassReflectFn),
+            native_method("getResource", "(Ljava/lang/String;)Ljava/net/URL;", NativeFn::ClassReflectFn),
             native_method("getComponentType", "()Ljava/lang/Class;", NativeFn::ClassReflectFn),
             native_method("getInterfaces", "()[Ljava/lang/Class;", NativeFn::ClassReflectFn),
             native_method("isAssignableFrom", "(Ljava/lang/Class;)Z", NativeFn::ClassReflectFn),
@@ -1254,6 +1368,17 @@ impl Vm {
             native_method("getFields", "()[Ljava/lang/reflect/Field;", NativeFn::ClassReflectFn),
             native_method("getDeclaredFields", "()[Ljava/lang/reflect/Field;", NativeFn::ClassReflectFn),
             native_method("isInstance", "(Ljava/lang/Object;)Z", NativeFn::ClassIsInstance),
+            native_method("cast", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::ClassIsInstance),
+            native_method("desiredAssertionStatus", "()Z", NativeFn::ClassReflectFn),
+            native_method("getPackage", "()Ljava/lang/Package;", NativeFn::ClassReflectFn),
+            native_method("getCanonicalName", "()Ljava/lang/String;", NativeFn::ClassReflectFn),
+            native_method("isArray", "()Z", NativeFn::ClassReflectFn),
+            native_method("isInterface", "()Z", NativeFn::ClassReflectFn),
+            native_method("getModifiers", "()I", NativeFn::ClassReflectFn),
+            native_method("getEnclosingMethod", "()Ljava/lang/reflect/Method;", NativeFn::ClassReflectFn),
+            native_method("getEnclosingConstructor", "()Ljava/lang/reflect/Constructor;", NativeFn::ClassReflectFn),
+            native_method("getDeclaringClass", "()Ljava/lang/Class;", NativeFn::ClassReflectFn),
+            native_method("getEnclosingClass", "()Ljava/lang/Class;", NativeFn::ClassReflectFn),
             ],
         });
         self.classes.insert("Ljava/io/Reader;".into(), ClassInfo {
@@ -1465,6 +1590,7 @@ impl Vm {
             methods: vec![
                 native_method("<init>", "(Ljava/io/OutputStream;)V", NativeFn::FilterOutputInit),
                 native_method("write", "([BII)V", NativeFn::FilterOutputFn),
+                native_method("write", "([B)V", NativeFn::FilterOutputFn),
                 native_method("write", "(I)V", NativeFn::FilterOutputFn),
                 native_method("flush", "()V", NativeFn::FilterOutputFn),
                 native_method("close", "()V", NativeFn::FilterOutputFn),
@@ -1529,10 +1655,23 @@ impl Vm {
                 MethodInfo {
                     name: "read".into(),
                     access_flags: 0x0001 | 0x0400, // public abstract
+                    signature: "()I".into(),
+                    kind: MethodKind::Native(NativeFn::InputStreamRead),
+                },
+                MethodInfo {
+                    name: "read".into(),
+                    access_flags: 0x0001 | 0x0400, // public abstract
                     signature: "([B)I".into(),
                     kind: MethodKind::Native(NativeFn::InputStreamRead),
                 },
+                MethodInfo {
+                    name: "read".into(),
+                    access_flags: 0x0001 | 0x0400, // public abstract
+                    signature: "([BII)I".into(),
+                    kind: MethodKind::Native(NativeFn::InputStreamRead),
+                },
                 native_method("available", "()I", NativeFn::StreamAvailable),
+                native_method("close", "()V", NativeFn::StreamClose),
                 native_method("reset", "()V", NativeFn::StreamReset),
                 native_method("mark", "(I)V", NativeFn::StreamMark),
                 native_method("markSupported", "()Z", NativeFn::StreamMark),
@@ -1555,17 +1694,6 @@ impl Vm {
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
-                native_method("sort", "([I)V", NativeFn::ArraysSort),
-                native_method("sort", "([J)V", NativeFn::ArraysSort),
-                native_method("sort", "([F)V", NativeFn::ArraysSort),
-                native_method("sort", "([D)V", NativeFn::ArraysSort),
-                native_method("sort", "([Ljava/lang/Object;Ljava/util/Comparator;)V", NativeFn::ArraysSort),
-                native_method("sort", "([Ljava/lang/Object;)V", NativeFn::ArraysSort),
-                native_method("binarySearch", "([I,I)I", NativeFn::ArraysBinarySearch),
-                native_method("binarySearch", "([J,J)I", NativeFn::ArraysBinarySearch),
-                native_method("binarySearch", "([F,F)I", NativeFn::ArraysBinarySearch),
-                native_method("binarySearch", "([D,D)I", NativeFn::ArraysBinarySearch),
-                native_method("binarySearch", "([Ljava/lang/Object;Ljava/lang/Object;)I", NativeFn::ArraysBinarySearch),
                 native_method("equals", "([I[I)Z", NativeFn::ArraysEquals),
                 native_method("equals", "([J[J)Z", NativeFn::ArraysEquals),
                 native_method("equals", "([F[F)Z", NativeFn::ArraysEquals),
@@ -1586,13 +1714,13 @@ impl Vm {
                 native_method("toString", "([Ljava/lang/Object;)Ljava/lang/String;", NativeFn::ArraysToString),
                 native_method("hashCode", "([Ljava/lang/Object;)I", NativeFn::ArraysHashCode),
                 native_method("hashCode", "([I)I", NativeFn::ArraysHashCode),
-                native_method("hashCode", "([J)J", NativeFn::ArraysHashCode),
-                native_method("hashCode", "([B)B", NativeFn::ArraysHashCode),
-                native_method("hashCode", "([S)S", NativeFn::ArraysHashCode),
-                native_method("hashCode", "([C)C", NativeFn::ArraysHashCode),
-                native_method("hashCode", "([Z)Z", NativeFn::ArraysHashCode),
-                native_method("hashCode", "([F)F", NativeFn::ArraysHashCode),
-                native_method("hashCode", "([D)D", NativeFn::ArraysHashCode),
+                native_method("hashCode", "([J)I", NativeFn::ArraysHashCode),
+                native_method("hashCode", "([B)I", NativeFn::ArraysHashCode),
+                native_method("hashCode", "([S)I", NativeFn::ArraysHashCode),
+                native_method("hashCode", "([C)I", NativeFn::ArraysHashCode),
+                native_method("hashCode", "([Z)I", NativeFn::ArraysHashCode),
+                native_method("hashCode", "([F)I", NativeFn::ArraysHashCode),
+                native_method("hashCode", "([D)I", NativeFn::ArraysHashCode),
                 native_method("deepToString", "([Ljava/lang/Object;)Ljava/lang/String;", NativeFn::ArraysDeepToString),
                 native_method("deepHashCode", "([Ljava/lang/Object;)I", NativeFn::ArraysDeepHashCodeFn),
                 native_method("asList", "([Ljava/lang/Object;)Ljava/util/List;", NativeFn::ArraysAsList),
@@ -1606,9 +1734,13 @@ impl Vm {
                 native_method("fill", "([SS)V", NativeFn::ArraysFill),
                 native_method("fill", "([Ljava/lang/Object;Ljava/lang/Object;)V", NativeFn::ArraysFill),
                 native_method("fill", "([IIII)V", NativeFn::ArraysFill),
-                native_method("fill", "([JJII)V", NativeFn::ArraysFill),
-                native_method("fill", "([FFII)V", NativeFn::ArraysFill),
-                native_method("fill", "([DDII)V", NativeFn::ArraysFill),
+                native_method("fill", "([JIIJ)V", NativeFn::ArraysFill),
+                native_method("fill", "([FIIF)V", NativeFn::ArraysFill),
+                native_method("fill", "([DIID)V", NativeFn::ArraysFill),
+                native_method("fill", "([ZIIZ)V", NativeFn::ArraysFill),
+                native_method("fill", "([BIIB)V", NativeFn::ArraysFill),
+                native_method("fill", "([CIIC)V", NativeFn::ArraysFill),
+                native_method("fill", "([SIIS)V", NativeFn::ArraysFill),
                 native_method("fill", "([Ljava/lang/Object;IILjava/lang/Object;)V", NativeFn::ArraysFill),
                 native_method("mismatch", "([I[I)I", NativeFn::ArraysMismatch),
                 native_method("mismatch", "([J[J)I", NativeFn::ArraysMismatch),
@@ -1629,6 +1761,16 @@ impl Vm {
                 native_method("copyOf", "([D)[D", NativeFn::ArraysCopyOf),
                 native_method("copyOf", "([Ljava/lang/Object;)[Ljava/lang/Object;", NativeFn::ArraysCopyOf),
                 native_method("copyOfRange", "([III)[I", NativeFn::ArraysCopyOfRange),
+                native_method("copyOf", "([II)[I", NativeFn::ArraysCopyOf),
+                native_method("copyOf", "([JI)[J", NativeFn::ArraysCopyOf),
+                native_method("copyOfRange", "([JII)[J", NativeFn::ArraysCopyOfRange),
+                native_method("copyOf", "([CI)[C", NativeFn::ArraysCopyOf),
+                native_method("copyOf", "([BI)[B", NativeFn::ArraysCopyOf),
+                native_method("copyOf", "([SI)[S", NativeFn::ArraysCopyOf),
+                native_method("copyOf", "([ZI)[Z", NativeFn::ArraysCopyOf),
+                native_method("copyOf", "([FI)[F", NativeFn::ArraysCopyOf),
+                native_method("copyOf", "([DI)[D", NativeFn::ArraysCopyOf),
+                native_method("copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;", NativeFn::ArraysCopyOf),
                 native_method("copyOfRange", "([JJI)[J", NativeFn::ArraysCopyOfRange),
                 native_method("copyOfRange", "([CII)[C", NativeFn::ArraysCopyOfRange),
                 native_method("copyOfRange", "([BII)[B", NativeFn::ArraysCopyOfRange),
@@ -1651,7 +1793,21 @@ impl Vm {
                 native_method("compareUnsigned", "([S[S)I", NativeFn::ArraysCompareUnsignedFn),
                 native_method("compareUnsigned", "([I[I)I", NativeFn::ArraysCompareUnsignedFn),
                 native_method("compareUnsigned", "([J[J)I", NativeFn::ArraysCompareUnsignedFn),
-            ],
+            ].into_iter().chain(["B", "C", "S", "I", "J", "F", "D"].iter().flat_map(|t| [
+                native_method("sort", &format!("([{t})V"), NativeFn::ArraysSort),
+                native_method("sort", &format!("([{t}II)V"), NativeFn::ArraysSort),
+                native_method("binarySearch", &format!("([{t}{t})I"), NativeFn::ArraysBinarySearch),
+                native_method("binarySearch", &format!("([{t}II{t})I"), NativeFn::ArraysBinarySearch),
+            ])).chain([
+                native_method("sort", "([Ljava/lang/Object;)V", NativeFn::ArraysSort),
+                native_method("sort", "([Ljava/lang/Object;II)V", NativeFn::ArraysSort),
+                native_method("sort", "([Ljava/lang/Object;Ljava/util/Comparator;)V", NativeFn::ArraysSort),
+                native_method("sort", "([Ljava/lang/Object;IILjava/util/Comparator;)V", NativeFn::ArraysSort),
+                native_method("binarySearch", "([Ljava/lang/Object;Ljava/lang/Object;)I", NativeFn::ArraysBinarySearch),
+                native_method("binarySearch", "([Ljava/lang/Object;IILjava/lang/Object;)I", NativeFn::ArraysBinarySearch),
+                native_method("binarySearch", "([Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)I", NativeFn::ArraysBinarySearch),
+                native_method("binarySearch", "([Ljava/lang/Object;IILjava/lang/Object;Ljava/util/Comparator;)I", NativeFn::ArraysBinarySearch),
+            ]).collect(),
         });
         self.classes.insert("Ljava/util/Arrays$ArrayList;".into(), ClassInfo {
             descriptor: "Ljava/util/Arrays$ArrayList;".into(),
@@ -1781,19 +1937,40 @@ impl Vm {
             methods: vec![
                 native_method("close", "()V", NativeFn::StreamClose),
                 native_method("flush", "()V", NativeFn::StreamClose),
+                // Abstract in Java; the native handles BAOS/TcpSocket
+                // receivers (socket output streams are BAOS-classed).
+                native_method("write", "(I)V", NativeFn::ByteArrayOutputStreamWrite),
+                native_method("write", "([B)V", NativeFn::OutputStreamWriteArray),
+                native_method("write", "([BII)V", NativeFn::ByteArrayOutputStreamWrite),
             ],
         });
         self.classes.insert("Ljava/io/ByteArrayOutputStream;".into(), ClassInfo {
             descriptor: "Ljava/io/ByteArrayOutputStream;".into(),
             superclass: Some("Ljava/io/OutputStream;".into()),
             static_fields: Vec::new(),
-            instance_fields: Vec::new(),
+            // Protected in Java; subclasses access them directly.
+            instance_fields: vec![
+                FieldInfo { name: "buf".into(), type_desc: "[B".into(), access_flags: 0x0004 },
+                FieldInfo { name: "count".into(), type_desc: "I".into(), access_flags: 0x0004 },
+            ],
             methods: vec![
                 MethodInfo {
                     name: "<init>".into(),
                     access_flags: 0x0001,
                     signature: "()V".into(),
                     kind: MethodKind::Native(NativeFn::ByteArrayOutputStreamInit),
+                },
+                MethodInfo {
+                    name: "<init>".into(),
+                    access_flags: 0x0001,
+                    signature: "(I)V".into(),
+                    kind: MethodKind::Native(NativeFn::ByteArrayOutputStreamInit),
+                },
+                MethodInfo {
+                    name: "write".into(),
+                    access_flags: 0x0001,
+                    signature: "(I)V".into(),
+                    kind: MethodKind::Native(NativeFn::ByteArrayOutputStreamWrite),
                 },
                 MethodInfo {
                     name: "write".into(),
@@ -1813,6 +1990,10 @@ impl Vm {
                     signature: "()Ljava/lang/String;".into(),
                     kind: MethodKind::Native(NativeFn::ByteArrayOutputStreamToString),
                 },
+                native_method("size", "()I", NativeFn::ByteArrayOutputStreamSize),
+                native_method("reset", "()V", NativeFn::ByteArrayOutputStreamReset),
+                native_method("writeTo", "(Ljava/io/OutputStream;)V", NativeFn::ByteArrayOutputStreamWriteTo),
+                native_method("toString", "(Ljava/lang/String;)Ljava/lang/String;", NativeFn::ByteArrayOutputStreamToString),
                 MethodInfo {
                     name: "toByteArray".into(),
                     access_flags: 0x0001,
@@ -1929,6 +2110,11 @@ impl Vm {
                 native_method(
                     "binarySearch",
                     "(Ljava/util/List;Ljava/lang/Object;)I",
+                    NativeFn::CollectionsFn,
+                ),
+                native_method(
+                    "binarySearch",
+                    "(Ljava/util/List;Ljava/lang/Object;Ljava/util/Comparator;)I",
                     NativeFn::CollectionsFn,
                 ),
                 native_method(
@@ -2108,13 +2294,33 @@ impl Vm {
                 native_method("getCanonicalPath", "()Ljava/lang/String;", NativeFn::FileFn),
                 native_method("deleteOnExit", "()V", NativeFn::FileFn),
                 native_method("setWritable", "(Z)Z", NativeFn::FileFn),
+                native_method("setWritable", "(ZZ)Z", NativeFn::FileFn),
                 native_method("setReadable", "(Z)Z", NativeFn::FileFn),
+                native_method("setReadable", "(ZZ)Z", NativeFn::FileFn),
                 native_method("setExecutable", "(Z)Z", NativeFn::FileFn),
+                native_method("setExecutable", "(ZZ)Z", NativeFn::FileFn),
                 native_method("getFreeSpace", "()J", NativeFn::FileFn),
                 native_method("getTotalSpace", "()J", NativeFn::FileFn),
                 native_method("getUsableSpace", "()J", NativeFn::FileFn),
             ],
         });
+        // File.separator & friends: real POSIX values, as on Android.
+        for (fname, ftype, text) in [
+            ("separator", "Ljava/lang/String;", "/"),
+            ("pathSeparator", "Ljava/lang/String;", ":"),
+        ] {
+            let h = self.alloc_string(text);
+            self.statics.insert(
+                ("Ljava/io/File;".to_string(), fname.to_string(), ftype.to_string()),
+                h,
+            );
+        }
+        for (fname, value) in [("separatorChar", '/' as u32), ("pathSeparatorChar", ':' as u32)] {
+            self.statics.insert(
+                ("Ljava/io/File;".to_string(), fname.to_string(), "C".to_string()),
+                value,
+            );
+        }
         self.classes.insert("Ljava/io/FileInputStream;".into(), ClassInfo {
             descriptor: "Ljava/io/FileInputStream;".into(),
             superclass: Some("Ljava/io/InputStream;".into()),
@@ -2122,6 +2328,7 @@ impl Vm {
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "(Ljava/lang/String;)V", NativeFn::FileInputStreamInit),
+                native_method("<init>", "(Ljava/io/File;)V", NativeFn::FileInputStreamInit),
                 native_method("close", "()V", NativeFn::StreamClose),
             ],
         });
@@ -2132,6 +2339,9 @@ impl Vm {
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "(Ljava/lang/String;)V", NativeFn::FileOutputStreamInit),
+                native_method("<init>", "(Ljava/io/File;)V", NativeFn::FileOutputStreamInit),
+                native_method("<init>", "(Ljava/lang/String;Z)V", NativeFn::FileOutputStreamInit),
+                native_method("<init>", "(Ljava/io/File;Z)V", NativeFn::FileOutputStreamInit),
                 native_method("write", "(I)V", NativeFn::FileOutputStreamWrite),
                 native_method("write", "([B)V", NativeFn::FileOutputStreamWrite),
                 native_method("write", "([BII)V", NativeFn::FileOutputStreamWrite),
@@ -2197,12 +2407,16 @@ impl Vm {
                 native_method("contains", "(Ljava/lang/Object;)Z", NativeFn::HashSetContains),
                 native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::HashSetRemove),
                 native_method("removeAll", "(Ljava/util/Collection;)Z", NativeFn::HashSetRemoveAll),
+                native_method("containsAll", "(Ljava/util/Collection;)Z", NativeFn::HashSetContainsAll),
+                native_method("retainAll", "(Ljava/util/Collection;)Z", NativeFn::HashSetRetainAll),
                 native_method("size", "()I", NativeFn::CollectionSize),
                 native_method("isEmpty", "()Z", NativeFn::CollectionIsEmpty),
                 native_method("clear", "()V", NativeFn::CollectionClear),
                 native_method("iterator", "()Ljava/util/Iterator;", NativeFn::HashSetIterator),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::HashSetEquals),
                 native_method("hashCode", "()I", NativeFn::HashSetHashCode),
+                native_method("toArray", "()[Ljava/lang/Object;", NativeFn::CollectionToArray),
+                native_method("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", NativeFn::CollectionToArray),
             ],
         });
         self.classes.insert("Ljava/util/HashMap;".into(), ClassInfo {
@@ -2211,11 +2425,20 @@ impl Vm {
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
+                native_method("putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
+                native_method("getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
+                native_method("replace", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
+                native_method("replace", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::MapConditionalFn),
+                native_method("remove", "(Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::MapConditionalFn),
+                native_method("computeIfAbsent", "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
                 native_method("<init>", "()V", NativeFn::HashMapInit),
                 native_method("<init>", "(I)V", NativeFn::HashMapInit),
+                native_method("<init>", "(IF)V", NativeFn::HashMapInit),
+                native_method("<init>", "(Ljava/util/Map;)V", NativeFn::HashMapInit),
                 native_method("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::HashMapPut),
                 native_method("get", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::HashMapGet),
                 native_method("containsKey", "(Ljava/lang/Object;)Z", NativeFn::HashMapContainsKey),
+                native_method("containsValue", "(Ljava/lang/Object;)Z", NativeFn::HashtableContainsValue),
                 native_method("remove", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::HashMapRemoveObject),
                 native_method("size", "()I", NativeFn::CollectionSize),
                 native_method("isEmpty", "()Z", NativeFn::CollectionIsEmpty),
@@ -2232,6 +2455,10 @@ impl Vm {
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
+                native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::MapViewFn),
+                native_method("removeAll", "(Ljava/util/Collection;)Z", NativeFn::MapViewFn),
+                native_method("retainAll", "(Ljava/util/Collection;)Z", NativeFn::MapViewFn),
+                native_method("removeIf", "(Ljava/util/function/Predicate;)Z", NativeFn::MapViewFn),
                 native_method("size", "()I", NativeFn::CollectionSize),
                 native_method("isEmpty", "()Z", NativeFn::CollectionIsEmpty),
                 native_method("clear", "()V", NativeFn::CollectionClear),
@@ -2247,6 +2474,10 @@ impl Vm {
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
+                native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::MapViewFn),
+                native_method("removeAll", "(Ljava/util/Collection;)Z", NativeFn::MapViewFn),
+                native_method("retainAll", "(Ljava/util/Collection;)Z", NativeFn::MapViewFn),
+                native_method("removeIf", "(Ljava/util/function/Predicate;)Z", NativeFn::MapViewFn),
                 native_method("size", "()I", NativeFn::CollectionSize),
                 native_method("isEmpty", "()Z", NativeFn::CollectionIsEmpty),
                 native_method("clear", "()V", NativeFn::CollectionClear),
@@ -2254,6 +2485,38 @@ impl Vm {
                 native_method("iterator", "()Ljava/util/Iterator;", NativeFn::CollectionIterator),
                 native_method("toArray", "()[Ljava/lang/Object;", NativeFn::CollectionToArray),
                 native_method("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", NativeFn::CollectionToArray),
+            ],
+        });
+        self.classes.insert("Ljava/util/concurrent/ConcurrentHashMap;".into(), ClassInfo {
+            descriptor: "Ljava/util/concurrent/ConcurrentHashMap;".into(),
+            superclass: Some("Ljava/util/HashMap;".into()),
+            static_fields: Vec::new(), instance_fields: Vec::new(),
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::HashMapInit),
+                native_method("<init>", "(I)V", NativeFn::HashMapInit),
+                native_method("<init>", "(IF)V", NativeFn::HashMapInit),
+                native_method("<init>", "(IFI)V", NativeFn::HashMapInit),
+                native_method("<init>", "(Ljava/util/Map;)V", NativeFn::HashMapInit),
+            ],
+        });
+        self.classes.insert("Ljava/util/concurrent/CopyOnWriteArrayList;".into(), ClassInfo {
+            descriptor: "Ljava/util/concurrent/CopyOnWriteArrayList;".into(),
+            superclass: Some("Ljava/util/ArrayList;".into()),
+            static_fields: Vec::new(), instance_fields: Vec::new(),
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::ArrayListInit),
+                native_method("<init>", "(Ljava/util/Collection;)V", NativeFn::ArrayListInit),
+                native_method("<init>", "([Ljava/lang/Object;)V", NativeFn::ArrayListInit),
+                native_method("addIfAbsent", "(Ljava/lang/Object;)Z", NativeFn::ArrayListAdd),
+            ],
+        });
+        self.classes.insert("Ljava/util/concurrent/CopyOnWriteArraySet;".into(), ClassInfo {
+            descriptor: "Ljava/util/concurrent/CopyOnWriteArraySet;".into(),
+            superclass: Some("Ljava/util/HashSet;".into()),
+            static_fields: Vec::new(), instance_fields: Vec::new(),
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::HashSetInit),
+                native_method("<init>", "(Ljava/util/Collection;)V", NativeFn::HashSetInitCollection),
             ],
         });
         self.classes.insert("Ljava/util/TreeMap;".into(), ClassInfo {
@@ -2265,6 +2528,12 @@ impl Vm {
                 native_method("<init>", "(Ljava/util/Comparator;)V", NativeFn::TreeMapInit),
                 native_method("<init>", "(Ljava/util/Map;)V", NativeFn::TreeMapInit),
                 native_method("<init>", "(Ljava/util/SortedMap;)V", NativeFn::TreeMapInit),
+                native_method("putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
+                native_method("getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
+                native_method("replace", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
+                native_method("replace", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::MapConditionalFn),
+                native_method("remove", "(Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::MapConditionalFn),
+                native_method("computeIfAbsent", "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", NativeFn::MapConditionalFn),
                 native_method("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::TreeMapFn),
                 native_method("get", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::TreeMapFn),
                 native_method("containsKey", "(Ljava/lang/Object;)Z", NativeFn::TreeMapFn),
@@ -2276,6 +2545,18 @@ impl Vm {
                 native_method("firstKey", "()Ljava/lang/Object;", NativeFn::TreeMapFn),
                 native_method("lastKey", "()Ljava/lang/Object;", NativeFn::TreeMapFn),
                 native_method("comparator", "()Ljava/util/Comparator;", NativeFn::TreeMapFn),
+                native_method("ceilingEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
+                native_method("floorEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
+                native_method("higherEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
+                native_method("lowerEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
+                native_method("ceilingKey", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::TreeMapFn),
+                native_method("floorKey", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::TreeMapFn),
+                native_method("higherKey", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::TreeMapFn),
+                native_method("lowerKey", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::TreeMapFn),
+                native_method("firstEntry", "()Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
+                native_method("lastEntry", "()Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
+                native_method("pollFirstEntry", "()Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
+                native_method("pollLastEntry", "()Ljava/util/Map$Entry;", NativeFn::TreeMapFn),
                 native_method("clone", "()Ljava/lang/Object;", NativeFn::TreeMapFn),
                 native_method("entrySet", "()Ljava/util/Set;", NativeFn::TreeMapFn),
                 native_method("keySet", "()Ljava/util/Set;", NativeFn::TreeMapFn),
@@ -2316,6 +2597,30 @@ impl Vm {
                 native_method("hashCode", "()I", NativeFn::TreeSetFn),
             ],
         });
+        // Colecciones ordenadas concurrentes: mismo orden y navegación que
+        // TreeMap/TreeSet; cada operación nativa es atómica en la VM.
+        self.classes.insert("Ljava/util/concurrent/ConcurrentSkipListMap;".into(), ClassInfo {
+            descriptor: "Ljava/util/concurrent/ConcurrentSkipListMap;".into(),
+            superclass: Some("Ljava/util/TreeMap;".into()),
+            static_fields: Vec::new(), instance_fields: Vec::new(),
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::TreeMapInit),
+                native_method("<init>", "(Ljava/util/Comparator;)V", NativeFn::TreeMapInit),
+                native_method("<init>", "(Ljava/util/Map;)V", NativeFn::TreeMapInit),
+                native_method("<init>", "(Ljava/util/SortedMap;)V", NativeFn::TreeMapInit),
+            ],
+        });
+        self.classes.insert("Ljava/util/concurrent/ConcurrentSkipListSet;".into(), ClassInfo {
+            descriptor: "Ljava/util/concurrent/ConcurrentSkipListSet;".into(),
+            superclass: Some("Ljava/util/TreeSet;".into()),
+            static_fields: Vec::new(), instance_fields: Vec::new(),
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::TreeSetInit),
+                native_method("<init>", "(Ljava/util/Comparator;)V", NativeFn::TreeSetInit),
+                native_method("<init>", "(Ljava/util/Collection;)V", NativeFn::TreeSetInit),
+                native_method("<init>", "(Ljava/util/SortedSet;)V", NativeFn::TreeSetInit),
+            ],
+        });
         self.classes.insert("Ljava/util/Collections$ReverseComparator;".into(), ClassInfo {
             descriptor: "Ljava/util/Collections$ReverseComparator;".into(),
             superclass: Some("Ljava/lang/Object;".into()),
@@ -2324,6 +2629,14 @@ impl Vm {
                 native_method("<init>", "()V", NativeFn::ReverseComparatorFn),
                 native_method("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", NativeFn::ReverseComparatorFn),
                 native_method("equals", "(Ljava/lang/Object;)Z", NativeFn::ReverseComparatorFn),
+            ],
+        });
+        self.classes.insert("Ljava/lang/String$CaseInsensitiveComparator;".into(), ClassInfo {
+            descriptor: "Ljava/lang/String$CaseInsensitiveComparator;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            static_fields: Vec::new(), instance_fields: Vec::new(),
+            methods: vec![
+                native_method("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", NativeFn::ReverseComparatorFn),
             ],
         });
         self.classes.insert("Ljava/util/Collections$ReverseComparatorWithComparator;".into(), ClassInfo {
@@ -2379,6 +2692,9 @@ impl Vm {
                 native_method("of", "([Ljava/lang/Object;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
                 native_method("of", "(Ljava/lang/Enum;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
                 native_method("of", "(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
+                native_method("of", "(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
+                native_method("of", "(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
+                native_method("of", "(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
                 native_method("of", "(Ljava/lang/Enum;[Ljava/lang/Enum;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
                 native_method("range", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
                 native_method("range", "(Ljava/lang/Enum;Ljava/lang/Enum;)Ljava/util/EnumSet;", NativeFn::EnumSetFn),
@@ -2457,11 +2773,13 @@ impl Vm {
                 native_method("compile", "(Ljava/lang/String;)Ljava/util/regex/Pattern;", NativeFn::PatternFn),
                 native_method("compile", "(Ljava/lang/String;I)Ljava/util/regex/Pattern;", NativeFn::PatternFn),
                 native_method("matches", "(Ljava/lang/String;Ljava/lang/String;)Z", NativeFn::PatternFn),
+                native_method("matches", "(Ljava/lang/String;Ljava/lang/CharSequence;)Z", NativeFn::PatternFn),
                 native_method("matcher", "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;", NativeFn::PatternFn),
                 native_method("split", "(Ljava/lang/CharSequence;)[Ljava/lang/String;", NativeFn::PatternFn),
                 native_method("split", "(Ljava/lang/CharSequence;I)[Ljava/lang/String;", NativeFn::PatternFn),
                 native_method("pattern", "()Ljava/lang/String;", NativeFn::PatternFn),
                 native_method("flags", "()I", NativeFn::PatternFn),
+                native_method("quote", "(Ljava/lang/String;)Ljava/lang/String;", NativeFn::PatternFn),
             ],
         });
         self.classes.insert("Ljava/util/regex/Matcher;".into(), ClassInfo {
@@ -2484,18 +2802,34 @@ impl Vm {
                 native_method("reset", "()Ljava/util/regex/Matcher;", NativeFn::MatcherFn),
                 native_method("reset", "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;", NativeFn::MatcherFn),
                 native_method("replaceAll", "(Ljava/lang/String;)Ljava/lang/String;", NativeFn::MatcherFn),
+                native_method("replaceFirst", "(Ljava/lang/String;)Ljava/lang/String;", NativeFn::MatcherFn),
+                native_method("appendReplacement", "(Ljava/lang/StringBuffer;Ljava/lang/String;)Ljava/util/regex/Matcher;", NativeFn::MatcherFn),
+                native_method("appendReplacement", "(Ljava/lang/StringBuilder;Ljava/lang/String;)Ljava/util/regex/Matcher;", NativeFn::MatcherFn),
+                native_method("appendTail", "(Ljava/lang/StringBuffer;)Ljava/lang/StringBuffer;", NativeFn::MatcherFn),
+                native_method("appendTail", "(Ljava/lang/StringBuilder;)Ljava/lang/StringBuilder;", NativeFn::MatcherFn),
+                native_method("quoteReplacement", "(Ljava/lang/String;)Ljava/lang/String;", NativeFn::MatcherFn),
+                native_method("pattern", "()Ljava/util/regex/Pattern;", NativeFn::MatcherFn),
+                native_method("region", "(II)Ljava/util/regex/Matcher;", NativeFn::MatcherFn),
+                native_method("regionStart", "()I", NativeFn::MatcherFn),
+                native_method("regionEnd", "()I", NativeFn::MatcherFn),
+                native_method("useAnchoringBounds", "(Z)Ljava/util/regex/Matcher;", NativeFn::MatcherFn),
+                native_method("useTransparentBounds", "(Z)Ljava/util/regex/Matcher;", NativeFn::MatcherFn),
             ],
         });
         self.classes.insert("Ljava/lang/ref/WeakReference;".into(), ClassInfo {
             descriptor: "Ljava/lang/ref/WeakReference;".into(),
-            superclass: Some("Ljava/lang/Object;".into()),
+            superclass: Some("Ljava/lang/ref/Reference;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "()V", NativeFn::WeakRefInit),
                 native_method("<init>", "(Ljava/lang/Object;)V", NativeFn::WeakRefInit),
+                native_method("<init>", "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V", NativeFn::WeakRefInit),
                 native_method("get", "()Ljava/lang/Object;", NativeFn::WeakRefFn),
                 native_method("clear", "()V", NativeFn::WeakRefFn),
+                native_method("isEnqueued", "()Z", NativeFn::WeakRefFn),
+                native_method("enqueue", "()Z", NativeFn::WeakRefFn),
+                native_method("refersTo", "(Ljava/lang/Object;)Z", NativeFn::WeakRefFn),
             ],
         });
         self.classes.insert("Ljava/lang/ThreadLocal;".into(), ClassInfo {
@@ -2509,6 +2843,12 @@ impl Vm {
                 native_method("set", "(Ljava/lang/Object;)V", NativeFn::ThreadLocalFn),
                 native_method("remove", "()V", NativeFn::ThreadLocalFn),
                 native_method("initialValue", "()Ljava/lang/Object;", NativeFn::ThreadLocalFn),
+                MethodInfo {
+                    name: "withInitial".into(),
+                    access_flags: 0x0001 | ACC_STATIC,
+                    signature: "(Ljava/util/function/Supplier;)Ljava/lang/ThreadLocal;".into(),
+                    kind: MethodKind::Native(NativeFn::ThreadLocalFn),
+                },
             ],
         });
         self.classes.insert("Ljava/lang/InheritableThreadLocal;".into(), ClassInfo {
@@ -2546,6 +2886,8 @@ impl Vm {
             static_fields: calendar_statics,
             instance_fields: Vec::new(),
             methods: vec![
+                native_method("<init>", "()V", NativeFn::CalendarFn),
+                native_method("<init>", "(Ljava/util/TimeZone;Ljava/util/Locale;)V", NativeFn::CalendarFn),
                 native_method("getInstance", "()Ljava/util/Calendar;", NativeFn::CalendarFn),
                 native_method("getInstance", "(Ljava/util/TimeZone;)Ljava/util/Calendar;", NativeFn::CalendarFn),
                 native_method("getInstance", "(Ljava/util/Locale;)Ljava/util/Calendar;", NativeFn::CalendarFn),
@@ -2557,6 +2899,8 @@ impl Vm {
                 native_method("getTime", "()Ljava/util/Date;", NativeFn::CalendarFn),
                 native_method("get", "(I)I", NativeFn::CalendarFn),
                 native_method("set", "(II)V", NativeFn::CalendarFn),
+                native_method("set", "(III)V", NativeFn::CalendarFn),
+                native_method("set", "(IIIII)V", NativeFn::CalendarFn),
                 native_method("set", "(IIIIII)V", NativeFn::CalendarFn),
                 native_method("add", "(II)V", NativeFn::CalendarFn),
                 native_method("roll", "(II)V", NativeFn::CalendarFn),
@@ -2632,7 +2976,7 @@ impl Vm {
         for (name, le) in [("BIG_ENDIAN", false), ("LITTLE_ENDIAN", true)] {
             let h = self.push_object(Object {
                 class: "Ljava/nio/ByteOrder;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::RustByteOrder(le),
                             marked: false,
             });
@@ -2641,121 +2985,19 @@ impl Vm {
                 h,
             );
         }
-        self.classes.insert("Ljava/nio/ByteBuffer;".into(), ClassInfo {
-            descriptor: "Ljava/nio/ByteBuffer;".into(),
+        self.classes.insert("Ljava/lang/reflect/AccessibleObject;".into(), ClassInfo {
+            descriptor: "Ljava/lang/reflect/AccessibleObject;".into(),
             superclass: Some("Ljava/lang/Object;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
-                native_method("allocate", "(I)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("allocateDirect", "(I)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("wrap", "([B)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("wrap", "([BII)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("get", "()B", NativeFn::ByteBufferFn),
-                native_method("get", "([B)V", NativeFn::ByteBufferFn),
-                native_method("get", "([BII)I", NativeFn::ByteBufferFn),
-                native_method("put", "(B)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("put", "([B)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("put", "([BII)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("getInt", "()I", NativeFn::ByteBufferFn),
-                native_method("getInt", "(I)I", NativeFn::ByteBufferFn),
-                native_method("putInt", "(I)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("putInt", "(II)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("getShort", "()S", NativeFn::ByteBufferFn),
-                native_method("getShort", "(I)S", NativeFn::ByteBufferFn),
-                native_method("putShort", "(S)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("putShort", "(IS)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("getLong", "()J", NativeFn::ByteBufferFn),
-                native_method("getLong", "(I)J", NativeFn::ByteBufferFn),
-                native_method("putLong", "(J)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("putLong", "(IJ)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("getFloat", "()F", NativeFn::ByteBufferFn),
-                native_method("getFloat", "(I)F", NativeFn::ByteBufferFn),
-                native_method("putFloat", "(F)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("putFloat", "(IF)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("getDouble", "()D", NativeFn::ByteBufferFn),
-                native_method("getDouble", "(I)D", NativeFn::ByteBufferFn),
-                native_method("putDouble", "(D)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("putDouble", "(ID)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("getChar", "()C", NativeFn::ByteBufferFn),
-                native_method("getChar", "(I)C", NativeFn::ByteBufferFn),
-                native_method("putChar", "(C)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("putChar", "(IC)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("position", "()I", NativeFn::ByteBufferFn),
-                native_method("position", "(I)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("limit", "()I", NativeFn::ByteBufferFn),
-                native_method("limit", "(I)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("capacity", "()I", NativeFn::ByteBufferFn),
-                native_method("remaining", "()I", NativeFn::ByteBufferFn),
-                native_method("hasRemaining", "()Z", NativeFn::ByteBufferFn),
-                native_method("hasArray", "()Z", NativeFn::ByteBufferFn),
-                native_method("array", "()[B", NativeFn::ByteBufferFn),
-                native_method("isReadOnly", "()Z", NativeFn::ByteBufferFn),
-                native_method("isDirect", "()Z", NativeFn::ByteBufferFn),
-                native_method("flip", "()Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("clear", "()Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("rewind", "()Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("mark", "()V", NativeFn::ByteBufferFn),
-                native_method("reset", "()V", NativeFn::ByteBufferFn),
-                native_method("order", "()Ljava/nio/ByteOrder;", NativeFn::ByteBufferFn),
-                native_method("order", "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("duplicate", "()Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("slice", "()Ljava/nio/ByteBuffer;", NativeFn::ByteBufferFn),
-                native_method("asIntBuffer", "()Ljava/nio/IntBuffer;", NativeFn::ByteBufferFn),
-                native_method("asShortBuffer", "()Ljava/nio/ShortBuffer;", NativeFn::ByteBufferFn),
-                native_method("asLongBuffer", "()Ljava/nio/LongBuffer;", NativeFn::ByteBufferFn),
-                native_method("asFloatBuffer", "()Ljava/nio/FloatBuffer;", NativeFn::ByteBufferFn),
-                native_method("asDoubleBuffer", "()Ljava/nio/DoubleBuffer;", NativeFn::ByteBufferFn),
-                native_method("asCharBuffer", "()Ljava/nio/CharBuffer;", NativeFn::ByteBufferFn),
+                native_method("setAccessible", "(Z)V", NativeFn::ReflectInvokeFn),
+                native_method("isAccessible", "()Z", NativeFn::ReflectInvokeFn),
             ],
         });
-        for (desc, get_name, put_name, elem) in [
-            ("Ljava/nio/IntBuffer;", "getInt", "putInt", "I"),
-            ("Ljava/nio/ShortBuffer;", "getShort", "putShort", "S"),
-            ("Ljava/nio/LongBuffer;", "getLong", "putLong", "J"),
-            ("Ljava/nio/FloatBuffer;", "getFloat", "putFloat", "F"),
-            ("Ljava/nio/DoubleBuffer;", "getDouble", "putDouble", "D"),
-            ("Ljava/nio/CharBuffer;", "getChar", "putChar", "C"),
-        ] {
-            let mk = |name: &str, signature: String| MethodInfo {
-                name: name.to_string(),
-                access_flags: 0x0001,
-                signature,
-                kind: MethodKind::Native(NativeFn::ByteBufferFn),
-            };
-            self.classes.insert(desc.into(), ClassInfo {
-                descriptor: desc.to_string(),
-                superclass: Some(if desc.ends_with("IntBuffer;") || desc.ends_with("ShortBuffer;") || desc.ends_with("LongBuffer;") || desc.ends_with("FloatBuffer;") || desc.ends_with("DoubleBuffer;") || desc.ends_with("CharBuffer;") {
-                    "Ljava/nio/ByteBuffer;".to_string()
-                } else {
-                    "Ljava/lang/Object;".to_string()
-                }),
-                static_fields: Vec::new(),
-                instance_fields: Vec::new(),
-                methods: vec![
-                    mk(get_name, format!("(){elem}")),
-                    mk(get_name, format!("(I){elem}")),
-                    mk(put_name, format!("({elem}){desc}")),
-                    mk(put_name, format!("(I{elem}){desc}")),
-                    mk("position", "()I".into()),
-                    mk("position", format!("(I){desc}")),
-                    mk("limit", "()I".into()),
-                    mk("limit", format!("(I){desc}")),
-                    mk("capacity", "()I".into()),
-                    mk("remaining", "()I".into()),
-                    mk("hasRemaining", "()Z".into()),
-                    mk("flip", format!("(){desc}")),
-                    mk("clear", format!("(){desc}")),
-                    mk("rewind", format!("(){desc}")),
-                    mk("order", "()Ljava/nio/ByteOrder;".into()),
-                    mk("order", format!("(Ljava/nio/ByteOrder;){desc}")),
-                    mk("toString", "()Ljava/lang/String;".into()),
-                ],
-            });
-        }
         self.classes.insert("Ljava/lang/reflect/Method;".into(), ClassInfo {
             descriptor: "Ljava/lang/reflect/Method;".into(),
-            superclass: Some("Ljava/lang/Object;".into()),
+            superclass: Some("Ljava/lang/reflect/AccessibleObject;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
@@ -2765,11 +3007,22 @@ impl Vm {
                 native_method("getParameterTypes", "()[Ljava/lang/Class;", NativeFn::ReflectInvokeFn),
                 native_method("getParameterCount", "()I", NativeFn::ReflectInvokeFn),
                 native_method("getDeclaringClass", "()Ljava/lang/Class;", NativeFn::ReflectInvokeFn),
+                native_method("getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", NativeFn::ReflectInvokeFn),
+                native_method("getAnnotations", "()[Ljava/lang/annotation/Annotation;", NativeFn::ReflectInvokeFn),
+                native_method("getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", NativeFn::ReflectInvokeFn),
+                native_method("isAnnotationPresent", "(Ljava/lang/Class;)Z", NativeFn::ReflectInvokeFn),
+                native_method("getGenericReturnType", "()Ljava/lang/reflect/Type;", NativeFn::ReflectInvokeFn),
+                native_method("toString", "()Ljava/lang/String;", NativeFn::ReflectInvokeFn),
+                native_method("setAccessible", "(Z)V", NativeFn::ReflectInvokeFn),
+                native_method("isAccessible", "()Z", NativeFn::ReflectInvokeFn),
+                native_method("getModifiers", "()I", NativeFn::ReflectInvokeFn),
+                native_method("isSynthetic", "()Z", NativeFn::ReflectInvokeFn),
+                native_method("isVarArgs", "()Z", NativeFn::ReflectInvokeFn),
             ],
         });
         self.classes.insert("Ljava/lang/reflect/Constructor;".into(), ClassInfo {
             descriptor: "Ljava/lang/reflect/Constructor;".into(),
-            superclass: Some("Ljava/lang/Object;".into()),
+            superclass: Some("Ljava/lang/reflect/AccessibleObject;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
@@ -2778,11 +3031,14 @@ impl Vm {
                 native_method("getParameterTypes", "()[Ljava/lang/Class;", NativeFn::ReflectInvokeFn),
                 native_method("getParameterCount", "()I", NativeFn::ReflectInvokeFn),
                 native_method("getDeclaringClass", "()Ljava/lang/Class;", NativeFn::ReflectInvokeFn),
+                native_method("setAccessible", "(Z)V", NativeFn::ReflectInvokeFn),
+                native_method("isAccessible", "()Z", NativeFn::ReflectInvokeFn),
+                native_method("getModifiers", "()I", NativeFn::ReflectInvokeFn),
             ],
         });
         self.classes.insert("Ljava/lang/reflect/Field;".into(), ClassInfo {
             descriptor: "Ljava/lang/reflect/Field;".into(),
-            superclass: Some("Ljava/lang/Object;".into()),
+            superclass: Some("Ljava/lang/reflect/AccessibleObject;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
@@ -2807,6 +3063,12 @@ impl Vm {
                 native_method("getName", "()Ljava/lang/String;", NativeFn::ReflectFieldFn),
                 native_method("getType", "()Ljava/lang/Class;", NativeFn::ReflectFieldFn),
                 native_method("getDeclaringClass", "()Ljava/lang/Class;", NativeFn::ReflectFieldFn),
+                native_method("setAccessible", "(Z)V", NativeFn::ReflectFieldFn),
+                native_method("isAccessible", "()Z", NativeFn::ReflectFieldFn),
+                native_method("getModifiers", "()I", NativeFn::ReflectFieldFn),
+                native_method("isSynthetic", "()Z", NativeFn::ReflectFieldFn),
+                native_method("isEnumConstant", "()Z", NativeFn::ReflectFieldFn),
+                native_method("toString", "()Ljava/lang/String;", NativeFn::ReflectFieldFn),
             ],
         });
         self.classes.insert("Ljava/lang/reflect/Modifier;".into(), ClassInfo {
@@ -2882,6 +3144,18 @@ impl Vm {
                 native_method("nextBytes", "([B)V", NativeFn::RandomFn),
             ],
         });
+        self.classes.insert("Ljava/util/concurrent/ThreadLocalRandom;".into(), ClassInfo {
+            descriptor: "Ljava/util/concurrent/ThreadLocalRandom;".into(),
+            superclass: Some("Ljava/util/Random;".into()),
+            static_fields: Vec::new(),
+            instance_fields: Vec::new(),
+            methods: vec![
+                native_method("current", "()Ljava/util/concurrent/ThreadLocalRandom;", NativeFn::RandomFn),
+                native_method("nextInt", "(II)I", NativeFn::RandomFn),
+                native_method("nextLong", "(J)J", NativeFn::RandomFn),
+                native_method("nextLong", "(JJ)J", NativeFn::RandomFn),
+            ],
+        });
         self.classes.insert("Ljava/security/Permission;".into(), ClassInfo {
             descriptor: "Ljava/security/Permission;".into(),
             superclass: Some("Ljava/lang/Object;".into()),
@@ -2925,6 +3199,209 @@ impl Vm {
                 native_method("getInstance", "(Ljava/lang/String;)Ljava/security/SecureRandom;", NativeFn::SecureRandomFn),
             ],
         });
+        // AccessController: no security manager (as on Android), but
+        // BouncyCastle calls doPrivileged during TLS setup.
+        for (desc, methods) in [
+            ("Ljava/security/PrivilegedAction;", vec![
+                native_method("run", "()Ljava/lang/Object;", NativeFn::AccessControllerFn),
+            ]),
+            ("Ljava/security/PrivilegedExceptionAction;", vec![
+                native_method("run", "()Ljava/lang/Object;", NativeFn::AccessControllerFn),
+            ]),
+            ("Ljava/security/AccessControlContext;", vec![
+                native_method("<init>", "()V", NativeFn::AccessControllerFn),
+                native_method("checkPermission", "(Ljava/security/Permission;)V", NativeFn::AccessControllerFn),
+            ]),
+            ("Ljava/security/AccessController;", vec![
+                native_method("doPrivileged", "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;", NativeFn::AccessControllerFn),
+                native_method("doPrivileged", "(Ljava/security/PrivilegedAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;", NativeFn::AccessControllerFn),
+                native_method("doPrivileged", "(Ljava/security/PrivilegedExceptionAction;)Ljava/lang/Object;", NativeFn::AccessControllerFn),
+                native_method("doPrivileged", "(Ljava/security/PrivilegedExceptionAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;", NativeFn::AccessControllerFn),
+                native_method("getContext", "()Ljava/security/AccessControlContext;", NativeFn::AccessControllerFn),
+                native_method("checkPermission", "(Ljava/security/Permission;)V", NativeFn::AccessControllerFn),
+            ]),
+        ] {
+            self.classes.insert(desc.into(), ClassInfo {
+                descriptor: desc.into(),
+                superclass: Some("Ljava/lang/Object;".into()),
+                static_fields: Vec::new(),
+                instance_fields: Vec::new(),
+                methods,
+            });
+        }
+        // java.math.BigInteger (BouncyCastle TLS DH/RSA needs it).
+        self.classes.insert("Ljava/math/BigInteger;".into(), ClassInfo {
+            descriptor: "Ljava/math/BigInteger;".into(),
+            superclass: Some("Ljava/lang/Number;".into()),
+            static_fields: vec![
+                FieldInfo { name: "ZERO".into(), type_desc: "Ljava/math/BigInteger;".into(), access_flags: 0x19 },
+                FieldInfo { name: "ONE".into(), type_desc: "Ljava/math/BigInteger;".into(), access_flags: 0x19 },
+                FieldInfo { name: "TEN".into(), type_desc: "Ljava/math/BigInteger;".into(), access_flags: 0x19 },
+            ],
+            instance_fields: Vec::new(),
+            methods: [
+                "<init>([B)V", "<init>(I[B)V", "<init>(Ljava/lang/String;)V",
+                "<init>(Ljava/lang/String;I)V", "<init>(ILjava/util/Random;)V",
+                "<init>(IILjava/util/Random;)V",
+                "valueOf(J)Ljava/math/BigInteger;",
+                "probablePrime(ILjava/util/Random;)Ljava/math/BigInteger;",
+                "abs()Ljava/math/BigInteger;", "negate()Ljava/math/BigInteger;",
+                "signum()I", "add(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "subtract(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "multiply(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "divide(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "remainder(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "divideAndRemainder(Ljava/math/BigInteger;)[Ljava/math/BigInteger;",
+                "mod(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "modPow(Ljava/math/BigInteger;Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "modInverse(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "gcd(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "pow(I)Ljava/math/BigInteger;",
+                "compareTo(Ljava/math/BigInteger;)I",
+                "equals(Ljava/lang/Object;)Z", "hashCode()I",
+                "min(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "max(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "and(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "or(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "xor(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                "not()Ljava/math/BigInteger;",
+                "shiftLeft(I)Ljava/math/BigInteger;",
+                "shiftRight(I)Ljava/math/BigInteger;",
+                "testBit(I)Z", "setBit(I)Ljava/math/BigInteger;",
+                "clearBit(I)Ljava/math/BigInteger;",
+                "flipBit(I)Ljava/math/BigInteger;",
+                "bitLength()I", "bitCount()I", "getLowestSetBit()I",
+                "isProbablePrime(I)Z",
+                "intValue()I", "longValue()J", "byteValue()B", "shortValue()S",
+                "floatValue()F", "doubleValue()D",
+                "toByteArray()[B", "toString()Ljava/lang/String;",
+                "toString(I)Ljava/lang/String;",
+            ]
+            .iter()
+            .map(|spec| {
+                let split = spec.find('(').unwrap();
+                native_method(&spec[..split], &spec[split..], NativeFn::BigIntegerFn)
+            })
+            .collect(),
+        });
+        for (name, value) in [
+            ("ZERO", crate::bigint::BigInt::zero()),
+            ("ONE", crate::bigint::BigInt::one()),
+            ("TEN", crate::bigint::BigInt::from_i64(10)),
+        ] {
+            let h = self.push_object(Object {
+                class: "Ljava/math/BigInteger;".into(),
+                fields: Default::default(),
+                kind: ObjectKind::RustBigInteger(value),
+                marked: false,
+            });
+            self.statics.insert(
+                ("Ljava/math/BigInteger;".to_string(), name.to_string(), "Ljava/math/BigInteger;".to_string()),
+                h,
+            );
+        }
+        // java.security.cert + PublicKey/X500Principal (TLS validation).
+        for (desc, superclass, specs) in [
+            ("Ljava/security/Key;", "Ljava/lang/Object;", vec![
+                "getAlgorithm()Ljava/lang/String;", "getFormat()Ljava/lang/String;",
+                "getEncoded()[B",
+            ]),
+            ("Ljava/security/PublicKey;", "Ljava/lang/Object;", vec![
+                "getAlgorithm()Ljava/lang/String;", "getFormat()Ljava/lang/String;",
+                "getEncoded()[B", "getModulus()Ljava/math/BigInteger;",
+                "getPublicExponent()Ljava/math/BigInteger;",
+                "equals(Ljava/lang/Object;)Z", "hashCode()I", "toString()Ljava/lang/String;",
+            ]),
+            ("Ljava/security/PrivateKey;", "Ljava/lang/Object;", vec![
+                "getAlgorithm()Ljava/lang/String;", "getFormat()Ljava/lang/String;",
+                "getEncoded()[B",
+            ]),
+            ("Ljava/security/Principal;", "Ljava/lang/Object;", vec![
+                "getName()Ljava/lang/String;", "equals(Ljava/lang/Object;)Z",
+                "hashCode()I", "toString()Ljava/lang/String;",
+            ]),
+            ("Ljavax/security/auth/x500/X500Principal;", "Ljava/lang/Object;", vec![
+                "<init>(Ljava/lang/String;)V", "<init>([B)V",
+                "getName()Ljava/lang/String;", "getName(Ljava/lang/String;)Ljava/lang/String;",
+                "getEncoded()[B", "equals(Ljava/lang/Object;)Z", "hashCode()I",
+                "toString()Ljava/lang/String;",
+            ]),
+            ("Ljava/security/cert/Certificate;", "Ljava/lang/Object;", vec![
+                "<init>(Ljava/lang/String;)V",
+                "getEncoded()[B", "getPublicKey()Ljava/security/PublicKey;",
+                "getType()Ljava/lang/String;",
+                "verify(Ljava/security/PublicKey;)V",
+                "verify(Ljava/security/PublicKey;Ljava/lang/String;)V",
+                "equals(Ljava/lang/Object;)Z", "hashCode()I", "toString()Ljava/lang/String;",
+            ]),
+            ("Ljava/security/cert/X509Certificate;", "Ljava/security/cert/Certificate;", vec![
+                "<init>()V",
+                "getEncoded()[B", "getPublicKey()Ljava/security/PublicKey;",
+                "getType()Ljava/lang/String;",
+                "verify(Ljava/security/PublicKey;)V",
+                "verify(Ljava/security/PublicKey;Ljava/lang/String;)V",
+                "equals(Ljava/lang/Object;)Z", "hashCode()I", "toString()Ljava/lang/String;",
+                "checkValidity()V", "checkValidity(Ljava/util/Date;)V",
+                "getVersion()I", "getSerialNumber()Ljava/math/BigInteger;",
+                "getIssuerDN()Ljava/security/Principal;",
+                "getSubjectDN()Ljava/security/Principal;",
+                "getIssuerX500Principal()Ljavax/security/auth/x500/X500Principal;",
+                "getSubjectX500Principal()Ljavax/security/auth/x500/X500Principal;",
+                "getNotBefore()Ljava/util/Date;", "getNotAfter()Ljava/util/Date;",
+                "getTBSCertificate()[B", "getSignature()[B",
+                "getSigAlgName()Ljava/lang/String;", "getSigAlgOID()Ljava/lang/String;",
+                "getIssuerUniqueID()[Z", "getSubjectUniqueID()[Z",
+                "getKeyUsage()[Z", "getExtendedKeyUsage()Ljava/util/List;", "getBasicConstraints()I",
+                "getSubjectAlternativeNames()Ljava/util/Collection;",
+                "getIssuerAlternativeNames()Ljava/util/Collection;",
+                "getExtensionValue(Ljava/lang/String;)[B",
+                "getCriticalExtensionOIDs()Ljava/util/Set;",
+                "getNonCriticalExtensionOIDs()Ljava/util/Set;",
+                "hasUnsupportedCriticalExtension()Z",
+            ]),
+            ("Ljava/security/cert/CertificateFactory;", "Ljava/lang/Object;", vec![
+                "getInstance(Ljava/lang/String;)Ljava/security/cert/CertificateFactory;",
+                "getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/cert/CertificateFactory;",
+                "getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/cert/CertificateFactory;",
+                "generateCertificate(Ljava/io/InputStream;)Ljava/security/cert/Certificate;",
+                "generateCertificates(Ljava/io/InputStream;)Ljava/util/Collection;",
+                "generateCertPath(Ljava/util/List;)Ljava/security/cert/CertPath;",
+                "generateCertPath(Ljava/io/InputStream;)Ljava/security/cert/CertPath;",
+                "getType()Ljava/lang/String;",
+            ]),
+            ("Ljava/security/cert/CertPath;", "Ljava/lang/Object;", vec![
+                "<init>(Ljava/lang/String;)V",
+                "getCertificates()Ljava/util/List;",
+                "getType()Ljava/lang/String;",
+                "getEncoded()[B", "getEncoded(Ljava/lang/String;)[B",
+                "getEncodings()Ljava/util/Iterator;",
+                "equals(Ljava/lang/Object;)Z", "hashCode()I", "toString()Ljava/lang/String;",
+            ]),
+            ("Ljava/security/interfaces/RSAPublicKey;", "Ljava/lang/Object;", vec![
+                "getModulus()Ljava/math/BigInteger;",
+                "getPublicExponent()Ljava/math/BigInteger;",
+                "getAlgorithm()Ljava/lang/String;", "getFormat()Ljava/lang/String;",
+                "getEncoded()[B",
+            ]),
+            ("Ljava/security/interfaces/ECPublicKey;", "Ljava/lang/Object;", vec![
+                "getAlgorithm()Ljava/lang/String;", "getFormat()Ljava/lang/String;",
+                "getEncoded()[B",
+            ]),
+        ] {
+            self.classes.insert(desc.into(), ClassInfo {
+                descriptor: desc.into(),
+                superclass: Some(superclass.into()),
+                static_fields: Vec::new(),
+                instance_fields: Vec::new(),
+                methods: specs
+                    .iter()
+                    .map(|spec| {
+                        let split = spec.find('(').unwrap();
+                        native_method(&spec[..split], &spec[split..], NativeFn::CertificateFn)
+                    })
+                    .collect(),
+            });
+        }
         self.classes.insert("Ljava/util/UUID;".into(), ClassInfo {
             descriptor: "Ljava/util/UUID;".into(),
             superclass: Some("Ljava/lang/Object;".into()),
@@ -3000,14 +3477,15 @@ impl Vm {
                 native_method("lastIndexOf", "(Ljava/lang/Object;)I", NativeFn::SubListFn),
                 native_method("iterator", "()Ljava/util/Iterator;", NativeFn::SubListFn),
                 native_method("toArray", "()[Ljava/lang/Object;", NativeFn::SubListFn),
-                native_method("add", "(Ljava/lang/Object;)Z", NativeFn::UnsupportedOperation),
-                native_method("add", "(ILjava/lang/Object;)V", NativeFn::UnsupportedOperation),
-                native_method("set", "(ILjava/lang/Object;)Ljava/lang/Object;", NativeFn::UnsupportedOperation),
-                native_method("remove", "(I)Ljava/lang/Object;", NativeFn::UnsupportedOperation),
-                native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::UnsupportedOperation),
-                native_method("addAll", "(Ljava/util/Collection;)Z", NativeFn::UnsupportedOperation),
-                native_method("addAll", "(ILjava/util/Collection;)Z", NativeFn::UnsupportedOperation),
-                native_method("clear", "()V", NativeFn::UnsupportedOperation),
+                native_method("add", "(Ljava/lang/Object;)Z", NativeFn::SubListFn),
+                native_method("add", "(ILjava/lang/Object;)V", NativeFn::SubListFn),
+                native_method("set", "(ILjava/lang/Object;)Ljava/lang/Object;", NativeFn::SubListFn),
+                native_method("remove", "(I)Ljava/lang/Object;", NativeFn::SubListFn),
+                native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::SubListFn),
+                native_method("addAll", "(Ljava/util/Collection;)Z", NativeFn::SubListFn),
+                native_method("addAll", "(ILjava/util/Collection;)Z", NativeFn::SubListFn),
+                native_method("clear", "()V", NativeFn::SubListFn),
+                native_method("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", NativeFn::SubListFn),
             ],
         });
         self.classes.insert("Ljava/util/LinkedList;".into(), ClassInfo {
@@ -3037,6 +3515,10 @@ impl Vm {
                 native_method("peekLast", "()Ljava/lang/Object;", NativeFn::LinkedListFn),
                 native_method("pollFirst", "()Ljava/lang/Object;", NativeFn::LinkedListFn),
                 native_method("pollLast", "()Ljava/lang/Object;", NativeFn::LinkedListFn),
+                native_method("offer", "(Ljava/lang/Object;)Z", NativeFn::LinkedListFn),
+                native_method("poll", "()Ljava/lang/Object;", NativeFn::LinkedListFn),
+                native_method("peek", "()Ljava/lang/Object;", NativeFn::LinkedListFn),
+                native_method("element", "()Ljava/lang/Object;", NativeFn::LinkedListFn),
                 native_method("push", "(Ljava/lang/Object;)V", NativeFn::LinkedListFn),
                 native_method("pop", "()Ljava/lang/Object;", NativeFn::LinkedListFn),
                 native_method("contains", "(Ljava/lang/Object;)Z", NativeFn::ArrayListContains),
@@ -3054,6 +3536,48 @@ impl Vm {
                 native_method("addAll", "(ILjava/util/Collection;)Z", NativeFn::ArrayListAddAll),
             ],
         });
+        // ConcurrentLinkedQueue/Deque, LinkedBlockingDeque: the
+        // LinkedList storage and Queue/Deque methods; heap access is
+        // already serialised by the VM, so they are thread-safe.
+        if let Some(linked) = self.classes.get("Ljava/util/LinkedList;").cloned() {
+            for desc in [
+                "Ljava/util/concurrent/ConcurrentLinkedQueue;",
+                "Ljava/util/concurrent/ConcurrentLinkedDeque;",
+                "Ljava/util/concurrent/LinkedBlockingDeque;",
+            ] {
+                let methods = linked
+                    .methods
+                    .iter()
+                    .filter(|m| !matches!(m.name.as_str(), "get" | "set" | "indexOf" | "lastIndexOf" | "listIterator")
+                        && !(m.name == "add" && m.signature.starts_with("(I"))
+                        && !(m.name == "remove" && m.signature == "(I)Ljava/lang/Object;")
+                        && !(m.name == "addAll" && m.signature.starts_with("(I")))
+                    .cloned()
+                    .collect();
+                let mut methods: Vec<MethodInfo> = methods;
+                if desc == "Ljava/util/concurrent/LinkedBlockingDeque;" {
+                    for (n, sg) in [
+                        ("put", "(Ljava/lang/Object;)V"), ("putFirst", "(Ljava/lang/Object;)V"), ("putLast", "(Ljava/lang/Object;)V"),
+                        ("offer", "(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z"),
+                        ("offerFirst", "(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z"),
+                        ("offerLast", "(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z"),
+                        ("take", "()Ljava/lang/Object;"), ("takeFirst", "()Ljava/lang/Object;"), ("takeLast", "()Ljava/lang/Object;"),
+                        ("poll", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;"),
+                        ("pollFirst", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;"),
+                        ("pollLast", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;"),
+                    ] {
+                        methods.push(native_method(n, sg, NativeFn::BlockingDequeFn));
+                    }
+                }
+                self.classes.entry(desc.into()).or_insert(ClassInfo {
+                    descriptor: desc.into(),
+                    superclass: Some("Ljava/util/AbstractCollection;".into()),
+                    static_fields: Vec::new(),
+                    instance_fields: Vec::new(),
+                    methods,
+                });
+            }
+        }
         self.classes.insert("Ljava/util/ArrayDeque;".into(), ClassInfo {
             descriptor: "Ljava/util/ArrayDeque;".into(),
             superclass: Some("Ljava/util/AbstractCollection;".into()),
@@ -3078,6 +3602,16 @@ impl Vm {
                 native_method("push", "(Ljava/lang/Object;)V", NativeFn::ArrayDequeFn),
                 native_method("pop", "()Ljava/lang/Object;", NativeFn::ArrayDequeFn),
                 native_method("element", "()Ljava/lang/Object;", NativeFn::ArrayDequeFn),
+                native_method("add", "(Ljava/lang/Object;)Z", NativeFn::ArrayListAdd),
+                native_method("offer", "(Ljava/lang/Object;)Z", NativeFn::ArrayDequeFn),
+                native_method("poll", "()Ljava/lang/Object;", NativeFn::ArrayDequeFn),
+                native_method("peek", "()Ljava/lang/Object;", NativeFn::ArrayDequeFn),
+                native_method("remove", "()Ljava/lang/Object;", NativeFn::ArrayDequeFn),
+                native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::ArrayListRemoveObject),
+                native_method("iterator", "()Ljava/util/Iterator;", NativeFn::ArrayListIterator),
+                native_method("toArray", "()[Ljava/lang/Object;", NativeFn::ArrayListToArray),
+                native_method("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", NativeFn::ArrayListToArray),
+                native_method("addAll", "(Ljava/util/Collection;)Z", NativeFn::ArrayListAddAll),
                 native_method("size", "()I", NativeFn::CollectionSize),
                 native_method("isEmpty", "()Z", NativeFn::CollectionIsEmpty),
                 native_method("clear", "()V", NativeFn::CollectionClear),
@@ -3117,6 +3651,8 @@ impl Vm {
                 native_method("listIterator", "()Ljava/util/ListIterator;", NativeFn::ListIteratorInit),
                 native_method("listIterator", "(I)Ljava/util/ListIterator;", NativeFn::ListIteratorInit),
                 native_method("elements", "()Ljava/util/Enumeration;", NativeFn::VectorFn),
+                native_method("copyInto", "([Ljava/lang/Object;)V", NativeFn::VectorFn),
+                native_method("setSize", "(I)V", NativeFn::VectorFn),
                 native_method("firstElement", "()Ljava/lang/Object;", NativeFn::VectorFn),
                 native_method("lastElement", "()Ljava/lang/Object;", NativeFn::VectorFn),
                 native_method("search", "(Ljava/lang/Object;)I", NativeFn::VectorFn),
@@ -3153,7 +3689,8 @@ impl Vm {
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "()V", NativeFn::MapInitFrom),
-                native_method("<init>", "(I)V", NativeFn::MapInitFrom),
+                native_method("<init>", "(I)V", NativeFn::HashMapInit),
+                native_method("<init>", "(IF)V", NativeFn::HashMapInit),
                 native_method("<init>", "(Ljava/util/Map;)V", NativeFn::MapInitFrom),
                 native_method("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::HashMapPut),
                 native_method("get", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::HashMapGet),
@@ -3224,6 +3761,11 @@ impl Vm {
                 native_method("readInt", "()I", NativeFn::DataInputStreamReadInt),
                 native_method("readLong", "()J", NativeFn::DataInputStreamReadLong),
                 native_method("readShort", "()S", NativeFn::DataInputStreamReadShort),
+                native_method("readBoolean", "()Z", NativeFn::DataInputStreamReadSmall),
+                native_method("readByte", "()B", NativeFn::DataInputStreamReadSmall),
+                native_method("readUnsignedByte", "()I", NativeFn::DataInputStreamReadSmall),
+                native_method("readChar", "()C", NativeFn::DataInputStreamReadSmall),
+                native_method("skipBytes", "(I)I", NativeFn::DataInputStreamReadSmall),
                 native_method("readUnsignedShort", "()I", NativeFn::DataInputStreamReadUnsignedShort),
                 native_method("readFloat", "()F", NativeFn::DataInputStreamReadFloat),
                 native_method("readDouble", "()D", NativeFn::DataInputStreamReadDouble),
@@ -3389,9 +3931,12 @@ impl Vm {
             static_fields: Vec::new(), instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "()V", NativeFn::CalendarFn),
+                native_method("<init>", "(III)V", NativeFn::CalendarFn),
+                native_method("<init>", "(IIIII)V", NativeFn::CalendarFn),
                 native_method("<init>", "(IIIIII)V", NativeFn::CalendarFn),
                 native_method("<init>", "(Ljava/util/TimeZone;)V", NativeFn::CalendarFn),
                 native_method("<init>", "(Ljava/util/Locale;)V", NativeFn::CalendarFn),
+                native_method("<init>", "(Ljava/util/TimeZone;Ljava/util/Locale;)V", NativeFn::CalendarFn),
             ],
         });
         self.classes.insert("Ljava/util/PriorityQueue;".into(), ClassInfo {
@@ -3402,11 +3947,20 @@ impl Vm {
                 native_method("<init>", "()V", NativeFn::PriorityQueueInit),
                 native_method("<init>", "(I)V", NativeFn::PriorityQueueInit),
                 native_method("<init>", "(Ljava/util/Collection;)V", NativeFn::PriorityQueueInit),
+                native_method("<init>", "(ILjava/util/Comparator;)V", NativeFn::PriorityQueueInit),
+                native_method("<init>", "(Ljava/util/PriorityQueue;)V", NativeFn::PriorityQueueInit),
+                native_method("<init>", "(Ljava/util/SortedSet;)V", NativeFn::PriorityQueueInit),
+                native_method("comparator", "()Ljava/util/Comparator;", NativeFn::PriorityQueueFn),
+                native_method("toArray", "()[Ljava/lang/Object;", NativeFn::PriorityQueueFn),
                 native_method("add", "(Ljava/lang/Object;)Z", NativeFn::PriorityQueueFn),
                 native_method("offer", "(Ljava/lang/Object;)Z", NativeFn::PriorityQueueFn),
                 native_method("peek", "()Ljava/lang/Object;", NativeFn::PriorityQueueFn),
                 native_method("poll", "()Ljava/lang/Object;", NativeFn::PriorityQueueFn),
                 native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::PriorityQueueFn),
+                native_method("remove", "()Ljava/lang/Object;", NativeFn::PriorityQueueFn),
+                native_method("element", "()Ljava/lang/Object;", NativeFn::PriorityQueueFn),
+                native_method("addAll", "(Ljava/util/Collection;)Z", NativeFn::PriorityQueueFn),
+                native_method("<init>", "(Ljava/util/Comparator;)V", NativeFn::PriorityQueueInit),
                 native_method("contains", "(Ljava/lang/Object;)Z", NativeFn::PriorityQueueFn),
                 native_method("size", "()I", NativeFn::PriorityQueueFn),
                 native_method("isEmpty", "()Z", NativeFn::PriorityQueueFn),
@@ -3420,7 +3974,8 @@ impl Vm {
             static_fields: Vec::new(), instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "()V", NativeFn::MapInitFrom),
-                native_method("<init>", "(I)V", NativeFn::MapInitFrom),
+                native_method("<init>", "(I)V", NativeFn::HashMapInit),
+                native_method("<init>", "(IF)V", NativeFn::HashMapInit),
                 native_method("<init>", "(Ljava/util/Map;)V", NativeFn::MapInitFrom),
             ],
         });
@@ -3490,6 +4045,10 @@ impl Vm {
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("load", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;", NativeFn::ServiceLoaderFn),
+                native_method("load", "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;", NativeFn::ServiceLoaderFn),
+                native_method("loadInstalled", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;", NativeFn::ServiceLoaderFn),
+                native_method("reload", "()V", NativeFn::ServiceLoaderFn),
+                native_method("findFirst", "()Ljava/util/Optional;", NativeFn::ServiceLoaderFn),
                 native_method("iterator", "()Ljava/util/Iterator;", NativeFn::ServiceLoaderFn),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::ObjectToString),
             ],
@@ -3529,15 +4088,22 @@ impl Vm {
         });
         self.classes.insert("Ljava/util/concurrent/LinkedBlockingQueue;".into(), ClassInfo {
             descriptor: "Ljava/util/concurrent/LinkedBlockingQueue;".into(),
-            superclass: Some("Ljava/lang/Object;".into()),
+            superclass: Some("Ljava/util/AbstractCollection;".into()),
             static_fields: Vec::new(), instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "()V", NativeFn::BlockingQueueInit),
                 native_method("<init>", "(I)V", NativeFn::BlockingQueueInit),
                 native_method("put", "(Ljava/lang/Object;)V", NativeFn::BlockingQueueFn),
                 native_method("offer", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("add", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("contains", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("remove", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                native_method("element", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                native_method("offer", "(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z", NativeFn::BlockingQueueFn),
                 native_method("take", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
                 native_method("poll", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                native_method("poll", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", NativeFn::BlockingQueueFn),
                 native_method("peek", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
                 native_method("size", "()I", NativeFn::BlockingQueueFn),
                 native_method("isEmpty", "()Z", NativeFn::BlockingQueueFn),
@@ -3546,14 +4112,137 @@ impl Vm {
                 native_method("remainingCapacity", "()I", NativeFn::BlockingQueueFn),
             ],
         });
+        // SynchronousQueue/ArrayBlockingQueue share the
+        // single-threaded blocking-queue model; ES thumbnail
+        // loader creates a SynchronousQueue while binding
+        // RecyclerView rows and onLayout died without it.
+        for desc in ["Ljava/util/concurrent/SynchronousQueue;", "Ljava/util/concurrent/ArrayBlockingQueue;"] {
+            self.classes.insert(desc.into(), ClassInfo {
+                descriptor: desc.into(),
+                superclass: Some("Ljava/util/AbstractCollection;".into()),
+                static_fields: Vec::new(), instance_fields: Vec::new(),
+                methods: vec![
+                    native_method("<init>", "()V", NativeFn::BlockingQueueInit),
+                    native_method("<init>", "(Z)V", NativeFn::BlockingQueueInit),
+                    native_method("<init>", "(I)V", NativeFn::BlockingQueueInit),
+                    native_method("<init>", "(IZ)V", NativeFn::BlockingQueueInit),
+                    native_method("put", "(Ljava/lang/Object;)V", NativeFn::BlockingQueueFn),
+                    native_method("offer", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("add", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("contains", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("remove", "(Ljava/lang/Object;)Z", NativeFn::BlockingQueueFn),
+                native_method("remove", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                native_method("element", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                    native_method("offer", "(Ljava/lang/Object;JLjava/util/concurrent/TimeUnit;)Z", NativeFn::BlockingQueueFn),
+                    native_method("take", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                    native_method("poll", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                    native_method("poll", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                    native_method("peek", "()Ljava/lang/Object;", NativeFn::BlockingQueueFn),
+                    native_method("size", "()I", NativeFn::BlockingQueueFn),
+                    native_method("isEmpty", "()Z", NativeFn::BlockingQueueFn),
+                    native_method("clear", "()V", NativeFn::BlockingQueueFn),
+                    native_method("iterator", "()Ljava/util/Iterator;", NativeFn::BlockingQueueFn),
+                    native_method("remainingCapacity", "()I", NativeFn::BlockingQueueFn),
+                ],
+            });
+        }
+        self.classes.insert(crate::natives::EXEC_WORKER.into(), ClassInfo {
+            descriptor: crate::natives::EXEC_WORKER.into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            static_fields: Vec::new(),
+            instance_fields: Vec::new(),
+            methods: vec![native_method("run", "()V", NativeFn::ExecutorFn)],
+        });
+        for desc in [
+            "Ljava/util/concurrent/ThreadPoolExecutor;",
+            "Ljava/util/concurrent/FutureTask;",
+            "Ljava/util/concurrent/Executors;",
+            "Ljava/util/concurrent/Executors$DefaultThreadFactory;",
+            "Ljava/util/concurrent/ScheduledThreadPoolExecutor;",
+            "Ljava/util/concurrent/AbstractExecutorService;",
+        ] {
+            self.classes.insert(desc.into(), ClassInfo {
+                descriptor: desc.into(),
+                superclass: Some("Ljava/lang/Object;".into()),
+                static_fields: Vec::new(), instance_fields: Vec::new(),
+                methods: vec![
+                    native_method("<init>", "()V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(Ljava/lang/Runnable;)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(Ljava/util/concurrent/Callable;)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(Ljava/lang/Runnable;Ljava/lang/Object;)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/RejectedExecutionHandler;)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;Ljava/util/concurrent/RejectedExecutionHandler;)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(I)V", NativeFn::ExecutorFn),
+                    native_method("<init>", "(ILjava/util/concurrent/ThreadFactory;)V", NativeFn::ExecutorFn),
+                    native_method("execute", "(Ljava/lang/Runnable;)V", NativeFn::ExecutorFn),
+                    native_method("setCorePoolSize", "(I)V", NativeFn::ExecutorFn),
+                    native_method("setMaximumPoolSize", "(I)V", NativeFn::ExecutorFn),
+                    native_method("submit", "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;", NativeFn::ExecutorFn),
+                    native_method("submit", "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;", NativeFn::ExecutorFn),
+                    native_method("submit", "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;", NativeFn::ExecutorFn),
+                    native_method("get", "()Ljava/lang/Object;", NativeFn::ExecutorFn),
+                    native_method("get", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", NativeFn::ExecutorFn),
+                    native_method("isDone", "()Z", NativeFn::ExecutorFn),
+                    native_method("isCancelled", "()Z", NativeFn::ExecutorFn),
+                    native_method("cancel", "(Z)Z", NativeFn::ExecutorFn),
+                    native_method("run", "()V", NativeFn::ExecutorFn),
+                    native_method("shutdown", "()V", NativeFn::ExecutorFn),
+                    native_method("shutdownNow", "()Ljava/util/List;", NativeFn::ExecutorFn),
+                    native_method("isShutdown", "()Z", NativeFn::ExecutorFn),
+                    native_method("isTerminated", "()Z", NativeFn::ExecutorFn),
+                    native_method("awaitTermination", "(JLjava/util/concurrent/TimeUnit;)Z", NativeFn::ExecutorFn),
+                    native_method("beforeExecute", "(Ljava/lang/Thread;Ljava/lang/Runnable;)V", NativeFn::ExecutorFn),
+                    native_method("afterExecute", "(Ljava/lang/Runnable;Ljava/lang/Throwable;)V", NativeFn::ExecutorFn),
+                    native_method("terminated", "()V", NativeFn::ExecutorFn),
+                    native_method("newFixedThreadPool", "(I)Ljava/util/concurrent/ExecutorService;", NativeFn::ExecutorFn),
+                    native_method("newFixedThreadPool", "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;", NativeFn::ExecutorFn),
+                    native_method("newCachedThreadPool", "()Ljava/util/concurrent/ExecutorService;", NativeFn::ExecutorFn),
+                    native_method("newCachedThreadPool", "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;", NativeFn::ExecutorFn),
+                    native_method("newSingleThreadExecutor", "()Ljava/util/concurrent/ExecutorService;", NativeFn::ExecutorFn),
+                    native_method("newScheduledThreadPool", "(I)Ljava/util/concurrent/ScheduledExecutorService;", NativeFn::ExecutorFn),
+                    native_method("newSingleThreadScheduledExecutor", "()Ljava/util/concurrent/ScheduledExecutorService;", NativeFn::ExecutorFn),
+                    native_method("defaultThreadFactory", "()Ljava/util/concurrent/ThreadFactory;", NativeFn::ExecutorFn),
+                    native_method("newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;", NativeFn::ExecutorFn),
+                ],
+            });
+        }
         self.classes.insert("Ljava/util/concurrent/TimeUnit;".into(), ClassInfo {
             descriptor: "Ljava/util/concurrent/TimeUnit;".into(),
             superclass: Some("Ljava/lang/Enum;".into()),
-            static_fields: Vec::new(), instance_fields: Vec::new(),
+            static_fields: ["NANOSECONDS", "MICROSECONDS", "MILLISECONDS", "SECONDS", "MINUTES", "HOURS", "DAYS"]
+                .iter().map(|n| FieldInfo { name: n.to_string(), type_desc: "Ljava/util/concurrent/TimeUnit;".into(), access_flags: 0x4019 }).collect(),
+            instance_fields: Vec::new(),
             methods: vec![
+                native_method("convert", "(JLjava/util/concurrent/TimeUnit;)J", NativeFn::TimeUnitFn),
+                native_method("toNanos", "(J)J", NativeFn::TimeUnitFn),
+                native_method("toMicros", "(J)J", NativeFn::TimeUnitFn),
                 native_method("toMillis", "(J)J", NativeFn::TimeUnitFn),
+                native_method("toSeconds", "(J)J", NativeFn::TimeUnitFn),
+                native_method("toMinutes", "(J)J", NativeFn::TimeUnitFn),
+                native_method("toHours", "(J)J", NativeFn::TimeUnitFn),
+                native_method("toDays", "(J)J", NativeFn::TimeUnitFn),
+                native_method("values", "()[Ljava/util/concurrent/TimeUnit;", NativeFn::TimeUnitFn),
+                native_method("valueOf", "(Ljava/lang/String;)Ljava/util/concurrent/TimeUnit;", NativeFn::TimeUnitFn),
             ],
         });
+        for (ordinal, uname) in ["NANOSECONDS", "MICROSECONDS", "MILLISECONDS", "SECONDS", "MINUTES", "HOURS", "DAYS"].iter().enumerate() {
+            let name_h = self.alloc_string(uname);
+            let mut fields = crate::object::FieldMap::default();
+            fields.insert(("Ljava/lang/Enum;".to_string(), "name".to_string(), "Ljava/lang/String;".to_string()), name_h);
+            fields.insert(("Ljava/lang/Enum;".to_string(), "ordinal".to_string(), "I".to_string()), ordinal as u32);
+            let h = self.push_object(Object {
+                class: "Ljava/util/concurrent/TimeUnit;".into(),
+                fields,
+                kind: ObjectKind::Ordinary,
+                marked: false,
+            });
+            self.statics.insert(
+                ("Ljava/util/concurrent/TimeUnit;".to_string(), uname.to_string(), "Ljava/util/concurrent/TimeUnit;".to_string()),
+                h,
+            );
+        }
         self.classes.insert("Ljava/util/concurrent/atomic/AtomicInteger;".into(), ClassInfo {
             descriptor: "Ljava/util/concurrent/atomic/AtomicInteger;".into(),
             superclass: Some("Ljava/lang/Number;".into()),
@@ -3589,6 +4278,29 @@ impl Vm {
                 native_method("getAndIncrement", "()J", NativeFn::AtomicLongFn),
                 native_method("toString", "()Ljava/lang/String;", NativeFn::AtomicLongFn),
                 native_method("longValue", "()J", NativeFn::AtomicLongFn),
+                native_method("compareAndSet", "(JJ)Z", NativeFn::AtomicLongFn),
+                native_method("weakCompareAndSet", "(JJ)Z", NativeFn::AtomicLongFn),
+                native_method("weakCompareAndSetPlain", "(JJ)Z", NativeFn::AtomicLongFn),
+                native_method("weakCompareAndSetVolatile", "(JJ)Z", NativeFn::AtomicLongFn),
+                native_method("weakCompareAndSetAcquire", "(JJ)Z", NativeFn::AtomicLongFn),
+                native_method("weakCompareAndSetRelease", "(JJ)Z", NativeFn::AtomicLongFn),
+                native_method("compareAndExchange", "(JJ)J", NativeFn::AtomicLongFn),
+                native_method("compareAndExchangeAcquire", "(JJ)J", NativeFn::AtomicLongFn),
+                native_method("compareAndExchangeRelease", "(JJ)J", NativeFn::AtomicLongFn),
+                native_method("decrementAndGet", "()J", NativeFn::AtomicLongFn),
+                native_method("getAndDecrement", "()J", NativeFn::AtomicLongFn),
+                native_method("addAndGet", "(J)J", NativeFn::AtomicLongFn),
+                native_method("getAndAdd", "(J)J", NativeFn::AtomicLongFn),
+                native_method("lazySet", "(J)V", NativeFn::AtomicLongFn),
+                native_method("setPlain", "(J)V", NativeFn::AtomicLongFn),
+                native_method("setOpaque", "(J)V", NativeFn::AtomicLongFn),
+                native_method("setRelease", "(J)V", NativeFn::AtomicLongFn),
+                native_method("getPlain", "()J", NativeFn::AtomicLongFn),
+                native_method("getOpaque", "()J", NativeFn::AtomicLongFn),
+                native_method("getAcquire", "()J", NativeFn::AtomicLongFn),
+                native_method("intValue", "()I", NativeFn::AtomicLongFn),
+                native_method("floatValue", "()F", NativeFn::AtomicLongFn),
+                native_method("doubleValue", "()D", NativeFn::AtomicLongFn),
             ],
         });
         self.classes.insert("Ljava/lang/Number;".into(), ClassInfo {
@@ -3618,16 +4330,211 @@ impl Vm {
                 native_method("toString", "()Ljava/lang/String;", NativeFn::AtomicBooleanFn),
             ],
         });
+        self.classes.insert("Ljava/util/concurrent/atomic/AtomicReference;".into(), ClassInfo {
+            descriptor: "Ljava/util/concurrent/atomic/AtomicReference;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            static_fields: Vec::new(),
+            instance_fields: vec![FieldInfo { name: "value".into(), type_desc: "Ljava/lang/Object;".into(), access_flags: 0x42 }],
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::AtomicRefFn),
+                native_method("<init>", "(Ljava/lang/Object;)V", NativeFn::AtomicRefFn),
+                native_method("get", "()Ljava/lang/Object;", NativeFn::AtomicRefFn),
+                native_method("set", "(Ljava/lang/Object;)V", NativeFn::AtomicRefFn),
+                native_method("lazySet", "(Ljava/lang/Object;)V", NativeFn::AtomicRefFn),
+                native_method("getAndSet", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::AtomicRefFn),
+                native_method("compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::AtomicRefFn),
+                native_method("weakCompareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::AtomicRefFn),
+                native_method("toString", "()Ljava/lang/String;", NativeFn::AtomicRefFn),
+            ],
+        });
+        for (desc, t, is, attempt) in [
+            ("Ljava/util/concurrent/atomic/AtomicMarkableReference;", "Z", "isMarked", "attemptMark"),
+            ("Ljava/util/concurrent/atomic/AtomicStampedReference;", "I", "getStamp", "attemptStamp"),
+        ] {
+            const O: &str = "Ljava/lang/Object;";
+            let m = |n: &str, s: String| native_method(n, &s, NativeFn::AtomicPairFn);
+            self.classes.insert(desc.into(), ClassInfo {
+                descriptor: desc.into(),
+                superclass: Some(O.into()),
+                static_fields: Vec::new(),
+                instance_fields: Vec::new(),
+                methods: vec![
+                    m("<init>", format!("({O}{t})V")),
+                    m("getReference", format!("(){O}")),
+                    m(is, format!("(){t}")),
+                    m("get", format!("([{t}){O}")),
+                    m("set", format!("({O}{t})V")),
+                    m("compareAndSet", format!("({O}{O}{t}{t})Z")),
+                    m("weakCompareAndSet", format!("({O}{O}{t}{t})Z")),
+                    m(attempt, format!("({O}{t})Z")),
+                ],
+            });
+        }
+        for (desc, elem) in [
+            ("Ljava/util/concurrent/atomic/AtomicReferenceArray;", "Ljava/lang/Object;"),
+            ("Ljava/util/concurrent/atomic/AtomicIntegerArray;", "I"),
+            ("Ljava/util/concurrent/atomic/AtomicLongArray;", "J"),
+        ] {
+            let _ = elem;
+            self.classes.insert(desc.into(), ClassInfo {
+                descriptor: desc.into(),
+                superclass: Some("Ljava/lang/Object;".into()),
+                static_fields: Vec::new(), instance_fields: Vec::new(),
+                methods: vec![
+                    native_method("<init>", "(I)V", NativeFn::AtomicArrayFn),
+                    native_method("length", "()I", NativeFn::AtomicArrayFn),
+                    native_method("get", "(I)Ljava/lang/Object;", NativeFn::AtomicArrayFn),
+                    native_method("get", "(I)I", NativeFn::AtomicArrayFn),
+                    native_method("get", "(I)J", NativeFn::AtomicArrayFn),
+                    native_method("set", "(ILjava/lang/Object;)V", NativeFn::AtomicArrayFn),
+                    native_method("set", "(II)V", NativeFn::AtomicArrayFn),
+                    native_method("set", "(IJ)V", NativeFn::AtomicArrayFn),
+                    native_method("lazySet", "(ILjava/lang/Object;)V", NativeFn::AtomicArrayFn),
+                    native_method("lazySet", "(II)V", NativeFn::AtomicArrayFn),
+                    native_method("lazySet", "(IJ)V", NativeFn::AtomicArrayFn),
+                    native_method("getAndSet", "(ILjava/lang/Object;)Ljava/lang/Object;", NativeFn::AtomicArrayFn),
+                    native_method("getAndSet", "(II)I", NativeFn::AtomicArrayFn),
+                    native_method("getAndSet", "(IJ)J", NativeFn::AtomicArrayFn),
+                    native_method("compareAndSet", "(ILjava/lang/Object;Ljava/lang/Object;)Z", NativeFn::AtomicArrayFn),
+                    native_method("compareAndSet", "(III)Z", NativeFn::AtomicArrayFn),
+                    native_method("compareAndSet", "(IJJ)Z", NativeFn::AtomicArrayFn),
+                    native_method("getAndIncrement", "(I)I", NativeFn::AtomicArrayFn),
+                    native_method("incrementAndGet", "(I)I", NativeFn::AtomicArrayFn),
+                    native_method("getAndAdd", "(II)I", NativeFn::AtomicArrayFn),
+                    native_method("addAndGet", "(II)I", NativeFn::AtomicArrayFn),
+                ],
+            });
+        }
+        for desc in [
+            "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;",
+            "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;",
+            "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;",
+        ] {
+            self.classes.insert(desc.into(), ClassInfo {
+                descriptor: desc.into(),
+                superclass: Some("Ljava/lang/Object;".into()),
+                static_fields: Vec::new(),
+                instance_fields: vec![FieldInfo { name: "offset".into(), type_desc: "I".into(), access_flags: 0x12 }],
+                methods: vec![
+                    native_method("newUpdater", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;", NativeFn::AtomicUpdaterFn),
+                    native_method("newUpdater", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;", NativeFn::AtomicUpdaterFn),
+                    native_method("newUpdater", "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;", NativeFn::AtomicUpdaterFn),
+                    native_method("get", "(Ljava/lang/Object;)I", NativeFn::AtomicUpdaterFn),
+                    native_method("get", "(Ljava/lang/Object;)J", NativeFn::AtomicUpdaterFn),
+                    native_method("get", "(Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::AtomicUpdaterFn),
+                    native_method("set", "(Ljava/lang/Object;I)V", NativeFn::AtomicUpdaterFn),
+                    native_method("set", "(Ljava/lang/Object;J)V", NativeFn::AtomicUpdaterFn),
+                    native_method("set", "(Ljava/lang/Object;Ljava/lang/Object;)V", NativeFn::AtomicUpdaterFn),
+                    native_method("lazySet", "(Ljava/lang/Object;I)V", NativeFn::AtomicUpdaterFn),
+                    native_method("lazySet", "(Ljava/lang/Object;J)V", NativeFn::AtomicUpdaterFn),
+                    native_method("lazySet", "(Ljava/lang/Object;Ljava/lang/Object;)V", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndSet", "(Ljava/lang/Object;I)I", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndSet", "(Ljava/lang/Object;J)J", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", NativeFn::AtomicUpdaterFn),
+                    native_method("compareAndSet", "(Ljava/lang/Object;II)Z", NativeFn::AtomicUpdaterFn),
+                    native_method("compareAndSet", "(Ljava/lang/Object;JJ)Z", NativeFn::AtomicUpdaterFn),
+                    native_method("compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::AtomicUpdaterFn),
+                    native_method("weakCompareAndSet", "(Ljava/lang/Object;II)Z", NativeFn::AtomicUpdaterFn),
+                    native_method("weakCompareAndSet", "(Ljava/lang/Object;JJ)Z", NativeFn::AtomicUpdaterFn),
+                    native_method("weakCompareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndIncrement", "(Ljava/lang/Object;)I", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndIncrement", "(Ljava/lang/Object;)J", NativeFn::AtomicUpdaterFn),
+                    native_method("incrementAndGet", "(Ljava/lang/Object;)I", NativeFn::AtomicUpdaterFn),
+                    native_method("incrementAndGet", "(Ljava/lang/Object;)J", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndDecrement", "(Ljava/lang/Object;)I", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndDecrement", "(Ljava/lang/Object;)J", NativeFn::AtomicUpdaterFn),
+                    native_method("decrementAndGet", "(Ljava/lang/Object;)I", NativeFn::AtomicUpdaterFn),
+                    native_method("decrementAndGet", "(Ljava/lang/Object;)J", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndAdd", "(Ljava/lang/Object;I)I", NativeFn::AtomicUpdaterFn),
+                    native_method("getAndAdd", "(Ljava/lang/Object;J)J", NativeFn::AtomicUpdaterFn),
+                    native_method("addAndGet", "(Ljava/lang/Object;I)I", NativeFn::AtomicUpdaterFn),
+                    native_method("addAndGet", "(Ljava/lang/Object;J)J", NativeFn::AtomicUpdaterFn),
+                ],
+            });
+        }
+        // sun.misc.Unsafe (Android 17 / Kotlin / AndroidX atomic updaters):
+        // offsets are registry indices into real field keys (see natives.rs).
+        self.classes.insert("Lsun/misc/Unsafe;".into(), ClassInfo {
+            descriptor: "Lsun/misc/Unsafe;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            static_fields: vec![FieldInfo { name: "theUnsafe".into(), type_desc: "Lsun/misc/Unsafe;".into(), access_flags: 0x1a }],
+            instance_fields: Vec::new(),
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::UnsafeFn),
+                native_method("getUnsafe", "()Lsun/misc/Unsafe;", NativeFn::UnsafeFn),
+                native_method("objectFieldOffset", "(Ljava/lang/reflect/Field;)J", NativeFn::UnsafeFn),
+                native_method("staticFieldOffset", "(Ljava/lang/reflect/Field;)J", NativeFn::UnsafeFn),
+                native_method("staticFieldBase", "(Ljava/lang/reflect/Field;)Ljava/lang/Object;", NativeFn::UnsafeFn),
+                native_method("arrayBaseOffset", "(Ljava/lang/Class;)I", NativeFn::UnsafeFn),
+                native_method("arrayIndexScale", "(Ljava/lang/Class;)I", NativeFn::UnsafeFn),
+                native_method("allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;", NativeFn::UnsafeFn),
+                native_method("compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", NativeFn::UnsafeFn),
+                native_method("compareAndSwapInt", "(Ljava/lang/Object;JII)Z", NativeFn::UnsafeFn),
+                native_method("compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z", NativeFn::UnsafeFn),
+                native_method("getObjectVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;", NativeFn::UnsafeFn),
+                native_method("putObjectVolatile", "(Ljava/lang/Object;JLjava/lang/Object;)V", NativeFn::UnsafeFn),
+                native_method("getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;", NativeFn::UnsafeFn),
+                native_method("putObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", NativeFn::UnsafeFn),
+                native_method("getIntVolatile", "(Ljava/lang/Object;J)I", NativeFn::UnsafeFn),
+                native_method("putIntVolatile", "(Ljava/lang/Object;JI)V", NativeFn::UnsafeFn),
+                native_method("getLongVolatile", "(Ljava/lang/Object;J)J", NativeFn::UnsafeFn),
+                native_method("putLongVolatile", "(Ljava/lang/Object;JJ)V", NativeFn::UnsafeFn),
+                native_method("getBooleanVolatile", "(Ljava/lang/Object;J)Z", NativeFn::UnsafeFn),
+                native_method("putBooleanVolatile", "(Ljava/lang/Object;JZ)V", NativeFn::UnsafeFn),
+                native_method("getAndSetObject", "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;", NativeFn::UnsafeFn),
+                native_method("getAndSetInt", "(Ljava/lang/Object;JI)I", NativeFn::UnsafeFn),
+                native_method("getAndAddInt", "(Ljava/lang/Object;JI)I", NativeFn::UnsafeFn),
+                native_method("getAndSetLong", "(Ljava/lang/Object;JJ)J", NativeFn::UnsafeFn),
+                native_method("getAndAddLong", "(Ljava/lang/Object;JJ)J", NativeFn::UnsafeFn),
+                native_method("getInt", "(Ljava/lang/Object;J)I", NativeFn::UnsafeFn),
+                native_method("putInt", "(Ljava/lang/Object;JI)V", NativeFn::UnsafeFn),
+                native_method("getLong", "(Ljava/lang/Object;J)J", NativeFn::UnsafeFn),
+                native_method("putLong", "(Ljava/lang/Object;JJ)V", NativeFn::UnsafeFn),
+                native_method("putOrderedObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", NativeFn::UnsafeFn),
+                native_method("putOrderedInt", "(Ljava/lang/Object;JI)V", NativeFn::UnsafeFn),
+                native_method("putOrderedLong", "(Ljava/lang/Object;JJ)V", NativeFn::UnsafeFn),
+                native_method("getBoolean", "(Ljava/lang/Object;J)Z", NativeFn::UnsafeFn),
+                native_method("putBoolean", "(Ljava/lang/Object;JZ)V", NativeFn::UnsafeFn),
+                native_method("getByte", "(Ljava/lang/Object;J)B", NativeFn::UnsafeFn),
+                native_method("putByte", "(Ljava/lang/Object;JB)V", NativeFn::UnsafeFn),
+                native_method("getShort", "(Ljava/lang/Object;J)S", NativeFn::UnsafeFn),
+                native_method("putShort", "(Ljava/lang/Object;JS)V", NativeFn::UnsafeFn),
+                native_method("getChar", "(Ljava/lang/Object;J)C", NativeFn::UnsafeFn),
+                native_method("putChar", "(Ljava/lang/Object;JC)V", NativeFn::UnsafeFn),
+                native_method("getFloat", "(Ljava/lang/Object;J)F", NativeFn::UnsafeFn),
+                native_method("putFloat", "(Ljava/lang/Object;JF)V", NativeFn::UnsafeFn),
+                native_method("getDouble", "(Ljava/lang/Object;J)D", NativeFn::UnsafeFn),
+                native_method("putDouble", "(Ljava/lang/Object;JD)V", NativeFn::UnsafeFn),
+                native_method("fullFence", "()V", NativeFn::UnsafeFn),
+                native_method("loadFence", "()V", NativeFn::UnsafeFn),
+                native_method("storeFence", "()V", NativeFn::UnsafeFn),
+            ],
+        });
+        let the_unsafe = self.push_object(Object {
+            class: "Lsun/misc/Unsafe;".into(),
+            fields: Default::default(),
+            kind: ObjectKind::Ordinary,
+            marked: false,
+        });
+        self.statics.insert(
+            ("Lsun/misc/Unsafe;".to_string(), "theUnsafe".to_string(), "Lsun/misc/Unsafe;".to_string()),
+            the_unsafe,
+        );
         self.classes.insert("Ljava/lang/reflect/Array;".into(), ClassInfo {
             descriptor: "Ljava/lang/reflect/Array;".into(),
             superclass: Some("Ljava/lang/Object;".into()),
             static_fields: Vec::new(), instance_fields: Vec::new(),
             methods: vec![
                 native_method("newInstance", "(Ljava/lang/Class;I)Ljava/lang/Object;", NativeFn::ReflectArrayFn),
+                native_method("newInstance", "(Ljava/lang/Class;[I)Ljava/lang/Object;", NativeFn::ReflectArrayFn),
                 native_method("getLength", "(Ljava/lang/Object;)I", NativeFn::ReflectArrayFn),
                 native_method("get", "(Ljava/lang/Object;I)Ljava/lang/Object;", NativeFn::ReflectArrayFn),
                 native_method("set", "(Ljava/lang/Object;ILjava/lang/Object;)V", NativeFn::ReflectArrayFn),
-            ],
+            ].into_iter().chain([("Boolean", "Z"), ("Byte", "B"), ("Char", "C"), ("Short", "S"), ("Int", "I"), ("Long", "J"), ("Float", "F"), ("Double", "D")]
+                .iter().flat_map(|(n, t)| [
+                    native_method(&format!("get{n}"), &format!("(Ljava/lang/Object;I){t}"), NativeFn::ReflectArrayFn),
+                    native_method(&format!("set{n}"), &format!("(Ljava/lang/Object;I{t})V"), NativeFn::ReflectArrayFn),
+                ])).collect(),
         });
         self.classes.insert("Ljava/lang/reflect/Proxy;".into(), ClassInfo {
             descriptor: "Ljava/lang/reflect/Proxy;".into(),
@@ -3663,12 +4570,17 @@ impl Vm {
             descriptor: "Ljava/lang/Package;".into(),
             superclass: Some("Ljava/lang/Object;".into()),
             static_fields: Vec::new(),
-            instance_fields: Vec::new(),
+            instance_fields: vec![FieldInfo { name: "name".into(), type_desc: "Ljava/lang/String;".into(), access_flags: 0x0002 }],
             methods: vec![
                 native_method("getName", "()Ljava/lang/String;", NativeFn::PackageFn),
                 native_method("getSpecificationVersion", "()Ljava/lang/String;", NativeFn::PackageFn),
                 native_method("getImplementationVersion", "()Ljava/lang/String;", NativeFn::PackageFn),
                 native_method("getImplementationTitle", "()Ljava/lang/String;", NativeFn::PackageFn),
+                native_method("getSpecificationTitle", "()Ljava/lang/String;", NativeFn::PackageFn),
+                native_method("getSpecificationVendor", "()Ljava/lang/String;", NativeFn::PackageFn),
+                native_method("getImplementationVendor", "()Ljava/lang/String;", NativeFn::PackageFn),
+                native_method("isSealed", "()Z", NativeFn::PackageFn),
+                native_method("toString", "()Ljava/lang/String;", NativeFn::PackageFn),
             ],
         });
         self.classes.insert("Ljava/lang/Process;".into(), ClassInfo {
@@ -3677,12 +4589,12 @@ impl Vm {
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
-                native_method("exit", "(I)V", NativeFn::SystemExit),
-                native_method("waitFor", "()I", NativeFn::ProcessNativeFn),
-                native_method("destroy", "()V", NativeFn::ProcessNativeFn),
-                native_method("getInputStream", "()Ljava/io/InputStream;", NativeFn::ProcessNativeFn),
-                native_method("getOutputStream", "()Ljava/io/OutputStream;", NativeFn::ProcessNativeFn),
-                native_method("getErrorStream", "()Ljava/io/InputStream;", NativeFn::ProcessNativeFn),
+                native_method("exitValue", "()I", NativeFn::ProcessBuilderFn),
+                native_method("waitFor", "()I", NativeFn::ProcessBuilderFn),
+                native_method("destroy", "()V", NativeFn::ProcessBuilderFn),
+                native_method("getInputStream", "()Ljava/io/InputStream;", NativeFn::ProcessBuilderFn),
+                native_method("getOutputStream", "()Ljava/io/OutputStream;", NativeFn::ProcessBuilderFn),
+                native_method("getErrorStream", "()Ljava/io/InputStream;", NativeFn::ProcessBuilderFn),
             ],
         });
         self.classes.insert("Ljava/lang/ProcessBuilder;".into(), ClassInfo {
@@ -3695,6 +4607,7 @@ impl Vm {
                 native_method("<init>", "([Ljava/lang/String;)V", NativeFn::ProcessBuilderFn),
                 native_method("command", "([Ljava/lang/String;)Ljava/lang/ProcessBuilder;", NativeFn::ProcessBuilderFn),
                 native_method("start", "()Ljava/lang/Process;", NativeFn::ProcessBuilderFn),
+                native_method("redirectErrorStream", "(Z)Ljava/lang/ProcessBuilder;", NativeFn::ProcessBuilderFn),
             ],
         });
         self.classes.insert("Ljava/lang/ProcessBuilder$Redirect;".into(), ClassInfo {
@@ -3741,6 +4654,11 @@ impl Vm {
                 native_method("findLoadedClass", "(Ljava/lang/String;)Ljava/lang/Class;", NativeFn::ClassLoaderFn),
                 native_method("defineClass", "([BII)Ljava/lang/Class;", NativeFn::ClassLoaderFn),
                 native_method("getParent", "()Ljava/lang/ClassLoader;", NativeFn::ClassLoaderFn),
+                native_method("getResource", "(Ljava/lang/String;)Ljava/net/URL;", NativeFn::ClassLoaderFn),
+                native_method("getResources", "(Ljava/lang/String;)Ljava/util/Enumeration;", NativeFn::ClassLoaderFn),
+                native_method("getSystemResources", "(Ljava/lang/String;)Ljava/util/Enumeration;", NativeFn::ClassLoaderFn),
+                native_method("getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", NativeFn::ClassLoaderFn),
+                native_method("getSystemClassLoader", "()Ljava/lang/ClassLoader;", NativeFn::ClassLoaderFn),
             ],
         });
         self.classes.insert("Ljava/util/Iterator;".into(), ClassInfo {
@@ -3783,7 +4701,8 @@ impl Vm {
                 MethodInfo { name: "isEmpty".into(), access_flags: 0x0001, signature: "()Z".into(), kind: MethodKind::Abstract },
                 MethodInfo { name: "contains".into(), access_flags: 0x0001, signature: "(Ljava/lang/Object;)Z".into(), kind: MethodKind::Abstract },
                 MethodInfo { name: "iterator".into(), access_flags: 0x0001, signature: "()Ljava/util/Iterator;".into(), kind: MethodKind::Abstract },
-                MethodInfo { name: "toArray".into(), access_flags: 0x0001, signature: "()[Ljava/lang/Object;".into(), kind: MethodKind::Abstract },
+                native_method("toArray", "()[Ljava/lang/Object;", NativeFn::CollectionToArray),
+                native_method("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", NativeFn::CollectionToArray),
                 MethodInfo { name: "add".into(), access_flags: 0x0001, signature: "(Ljava/lang/Object;)Z".into(), kind: MethodKind::Abstract },
                 MethodInfo { name: "remove".into(), access_flags: 0x0001, signature: "(Ljava/lang/Object;)Z".into(), kind: MethodKind::Abstract },
                 MethodInfo { name: "containsAll".into(), access_flags: 0x0001, signature: "(Ljava/util/Collection;)Z".into(), kind: MethodKind::Abstract },
@@ -3870,13 +4789,20 @@ impl Vm {
         });
         self.classes.insert("Ljava/io/BufferedInputStream;".into(), ClassInfo {
             descriptor: "Ljava/io/BufferedInputStream;".into(),
-            superclass: Some("Ljava/io/InputStream;".into()),
+            superclass: Some("Ljava/io/FilterInputStream;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
                 native_method("<init>", "(Ljava/io/InputStream;)V", NativeFn::BufferedInputInit),
                 native_method("<init>", "(Ljava/io/InputStream;I)V", NativeFn::BufferedInputInit),
-                native_method("close", "()V", NativeFn::StreamClose),
+                native_method("read", "()I", NativeFn::BufferedInputFn),
+                native_method("read", "([B)I", NativeFn::BufferedInputFn),
+                native_method("read", "([BII)I", NativeFn::BufferedInputFn),
+                native_method("available", "()I", NativeFn::BufferedInputFn),
+                native_method("close", "()V", NativeFn::BufferedInputFn),
+                native_method("markSupported", "()Z", NativeFn::BufferedInputFn),
+                native_method("mark", "(I)V", NativeFn::BufferedInputFn),
+                native_method("reset", "()V", NativeFn::BufferedInputFn),
             ],
         });
         self.classes.insert("Ljava/io/BufferedOutputStream;".into(), ClassInfo {
@@ -3888,7 +4814,6 @@ impl Vm {
                 native_method("<init>", "(Ljava/io/OutputStream;)V", NativeFn::BufferedOutputInit),
                 native_method("<init>", "(Ljava/io/OutputStream;I)V", NativeFn::BufferedOutputInit),
                 native_method("write", "(I)V", NativeFn::BufferedOutputWrite),
-                native_method("write", "([B)V", NativeFn::BufferedOutputWrite),
                 native_method("write", "([BII)V", NativeFn::BufferedOutputWrite),
                 native_method("flush", "()V", NativeFn::BufferedOutputFlush),
                 native_method("close", "()V", NativeFn::BufferedOutputClose),
@@ -3993,6 +4918,13 @@ impl Vm {
                 native_method("setDefault", "(Ljava/util/Locale;Ljava/util/Locale;)V", NativeFn::LocaleFn),
                 native_method("getISOCountries", "()[Ljava/lang/String;", NativeFn::LocaleFn),
                 native_method("getISOLanguages", "()[Ljava/lang/String;", NativeFn::LocaleFn),
+                native_method("forLanguageTag", "(Ljava/lang/String;)Ljava/util/Locale;", NativeFn::LocaleFn),
+                native_method("toLanguageTag", "()Ljava/lang/String;", NativeFn::LocaleFn),
+                native_method("getScript", "()Ljava/lang/String;", NativeFn::LocaleFn),
+                native_method("getDisplayName", "()Ljava/lang/String;", NativeFn::LocaleFn),
+                native_method("getDisplayName", "(Ljava/util/Locale;)Ljava/lang/String;", NativeFn::LocaleFn),
+                native_method("getISO3Language", "()Ljava/lang/String;", NativeFn::LocaleFn),
+                native_method("getISO3Country", "()Ljava/lang/String;", NativeFn::LocaleFn),
             ],
         });
         for (name, lang, country, variant) in [
@@ -4016,7 +4948,7 @@ impl Vm {
         ] {
             let h = self.push_object(Object {
                 class: "Ljava/util/Locale;".into(),
-                fields: HashMap::new(),
+                fields: Default::default(),
                 kind: ObjectKind::RustLocale {
                     lang: lang.to_string(),
                     country: country.to_string(),
@@ -4048,6 +4980,10 @@ impl Vm {
                 native_method("<init>", "(Ljava/lang/Runnable;)V", NativeFn::ThreadInit),
                 native_method("<init>", "(Ljava/lang/Runnable;Ljava/lang/String;)V", NativeFn::ThreadInit),
                 native_method("<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V", NativeFn::ThreadInit),
+                native_method("<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;)V", NativeFn::ThreadInit),
+                native_method("<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;)V", NativeFn::ThreadInit),
+                native_method("<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;J)V", NativeFn::ThreadInit),
+                native_method("<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;JZ)V", NativeFn::ThreadInit),
                 native_method("currentThread", "()Ljava/lang/Thread;", NativeFn::ThreadCurrentThread),
                 native_method("sleep", "(J)V", NativeFn::ThreadSleep),
                 native_method("sleep", "(JI)V", NativeFn::ThreadSleep),
@@ -4062,7 +4998,22 @@ impl Vm {
                 native_method("setName", "(Ljava/lang/String;)V", NativeFn::ThreadFn),
                 native_method("isAlive", "()Z", NativeFn::ThreadFn),
                 native_method("isInterrupted", "()Z", NativeFn::ThreadFn),
+                native_method("interrupted", "()Z", NativeFn::ThreadFn),
                 native_method("getId", "()J", NativeFn::ThreadFn),
+                native_method("setPriority", "(I)V", NativeFn::ThreadFn),
+                native_method("getPriority", "()I", NativeFn::ThreadFn),
+                native_method("setDaemon", "(Z)V", NativeFn::ThreadFn),
+                native_method("isDaemon", "()Z", NativeFn::ThreadFn),
+                native_method("getStackTrace", "()[Ljava/lang/StackTraceElement;", NativeFn::ThreadFn),
+                native_method("getState", "()Ljava/lang/Thread$State;", NativeFn::ThreadFn),
+                native_method("getThreadGroup", "()Ljava/lang/ThreadGroup;", NativeFn::ThreadFn),
+                native_method("getContextClassLoader", "()Ljava/lang/ClassLoader;", NativeFn::ThreadFn),
+                native_method("setContextClassLoader", "(Ljava/lang/ClassLoader;)V", NativeFn::ThreadFn),
+                native_method("setUncaughtExceptionHandler", "(Ljava/lang/Thread$UncaughtExceptionHandler;)V", NativeFn::ThreadFn),
+                native_method("getUncaughtExceptionHandler", "()Ljava/lang/Thread$UncaughtExceptionHandler;", NativeFn::ThreadFn),
+                native_method("getDefaultUncaughtExceptionHandler", "()Ljava/lang/Thread$UncaughtExceptionHandler;", NativeFn::ThreadFn),
+                native_method("setDefaultUncaughtExceptionHandler", "(Ljava/lang/Thread$UncaughtExceptionHandler;)V", NativeFn::ThreadFn),
+                native_method("checkAccess", "()V", NativeFn::ThreadFn),
             ],
         });
         self.classes.insert("Ljava/lang/Thread$UncaughtExceptionHandler;".into(), ClassInfo {
@@ -4091,6 +5042,7 @@ impl Vm {
                 native_method("activeCount", "()I", NativeFn::ThreadGroupActiveCount),
                 native_method("enumerate", "([Ljava/lang/Thread;)I", NativeFn::ThreadGroupEnumerate),
                 native_method("destroy", "()V", NativeFn::ThreadGroupDestroy),
+                native_method("uncaughtException", "(Ljava/lang/Thread;Ljava/lang/Throwable;)V", NativeFn::ThreadGroupUncaught),
                 native_method("isDestroyed", "()Z", NativeFn::ThreadGroupIsDestroyed),
             ],
         });
@@ -4189,13 +5141,13 @@ impl Vm {
         });
         let out_handle = self.push_object(Object {
             class: "Ljava/io/PrintStream;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::PrintStream,
                     marked: false,
         });
         let err_handle = self.push_object(Object {
             class: "Ljava/io/PrintStream;".into(),
-            fields: HashMap::new(),
+            fields: Default::default(),
             kind: ObjectKind::PrintStream,
                     marked: false,
         });
@@ -4233,6 +5185,18 @@ impl Vm {
             methods: vec![
                 native_method("isEmpty", "(Ljava/lang/CharSequence;)Z", NativeFn::TextUtilsFn),
                 native_method("join", "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;", NativeFn::TextUtilsFn),
+                native_method("join", "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;", NativeFn::TextUtilsFn),
+                native_method("equals", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Z", NativeFn::TextUtilsFn),
+                native_method("isDigitsOnly", "(Ljava/lang/CharSequence;)Z", NativeFn::TextUtilsFn),
+                native_method("split", "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;", NativeFn::TextUtilsFn),
+                native_method("ellipsize", "(Ljava/lang/CharSequence;Landroid/text/TextPaint;FLandroid/text/TextUtils$TruncateAt;)Ljava/lang/CharSequence;", NativeFn::TextUtilsFn),
+                native_method("concat", "([Ljava/lang/CharSequence;)Ljava/lang/CharSequence;", NativeFn::TextUtilsFn),
+                native_method("htmlEncode", "(Ljava/lang/String;)Ljava/lang/String;", NativeFn::TextUtilsFn),
+                native_method("getTrimmedLength", "(Ljava/lang/CharSequence;)I", NativeFn::TextUtilsFn),
+                native_method("indexOf", "(Ljava/lang/CharSequence;C)I", NativeFn::TextUtilsFn),
+                native_method("indexOf", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)I", NativeFn::TextUtilsFn),
+                native_method("lastIndexOf", "(Ljava/lang/CharSequence;C)I", NativeFn::TextUtilsFn),
+                native_method("indexOf", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;I)I", NativeFn::TextUtilsFn),
             ],
         });
 
@@ -4384,6 +5348,7 @@ impl Vm {
             time_class(
                 "Ljava/time/Instant;",
                 vec![
+                    ("now", "()Ljava/time/Instant;", NativeFn::InstantFn),
                     ("ofEpochSecond", "(J)Ljava/time/Instant;", NativeFn::InstantFn),
                     ("ofEpochSecond", "(JI)Ljava/time/Instant;", NativeFn::InstantFn),
                     ("ofEpochMilli", "(J)Ljava/time/Instant;", NativeFn::InstantFn),
@@ -4415,6 +5380,9 @@ impl Vm {
                     ("ofSeconds", "(J)Ljava/time/Duration;", NativeFn::DurationFn),
                     ("ofSeconds", "(JI)Ljava/time/Duration;", NativeFn::DurationFn),
                     ("ofMillis", "(J)Ljava/time/Duration;", NativeFn::DurationFn),
+                    ("ofMinutes", "(J)Ljava/time/Duration;", NativeFn::DurationFn),
+                    ("ofHours", "(J)Ljava/time/Duration;", NativeFn::DurationFn),
+                    ("ofDays", "(J)Ljava/time/Duration;", NativeFn::DurationFn),
                     ("ofNanos", "(J)Ljava/time/Duration;", NativeFn::DurationFn),
                     ("parse", "(Ljava/lang/CharSequence;)Ljava/time/Duration;", NativeFn::DurationFn),
                     ("abs", "()Ljava/time/Duration;", NativeFn::DurationFn),
@@ -4462,44 +5430,76 @@ impl Vm {
         );
         self.classes.insert("Ljava/lang/ref/ReferenceQueue;".into(), ClassInfo {
             descriptor: "Ljava/lang/ref/ReferenceQueue;".into(),
-            superclass: None,
+            superclass: Some("Ljava/lang/Object;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
-                MethodInfo { name: "poll".into(), access_flags: 0x0001, signature: "()Ljava/lang/ref/Reference;".into(), kind: MethodKind::Abstract },
-                MethodInfo { name: "remove".into(), access_flags: 0x0001, signature: "()Ljava/lang/ref/Reference;".into(), kind: MethodKind::Abstract },
-                MethodInfo { name: "remove".into(), access_flags: 0x0001, signature: "(J)Ljava/lang/ref/Reference;".into(), kind: MethodKind::Abstract },
+                native_method("<init>", "()V", NativeFn::ObjectFinalize),
+                native_method("poll", "()Ljava/lang/ref/Reference;", NativeFn::WeakRefFn),
+                native_method("remove", "()Ljava/lang/ref/Reference;", NativeFn::WeakRefFn),
+                native_method("remove", "(J)Ljava/lang/ref/Reference;", NativeFn::WeakRefFn),
+            ],
+        });
+        self.classes.insert("Ljava/lang/ref/Reference;".into(), ClassInfo {
+            descriptor: "Ljava/lang/ref/Reference;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            static_fields: Vec::new(),
+            instance_fields: Vec::new(),
+            methods: vec![
+                native_method("<init>", "()V", NativeFn::WeakRefInit),
+                native_method("<init>", "(Ljava/lang/Object;)V", NativeFn::WeakRefInit),
+                native_method("<init>", "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V", NativeFn::WeakRefInit),
+                native_method("get", "()Ljava/lang/Object;", NativeFn::WeakRefFn),
+                native_method("clear", "()V", NativeFn::WeakRefFn),
+                native_method("isEnqueued", "()Z", NativeFn::WeakRefFn),
+                native_method("enqueue", "()Z", NativeFn::WeakRefFn),
+                native_method("refersTo", "(Ljava/lang/Object;)Z", NativeFn::WeakRefFn),
             ],
         });
         self.classes.insert("Ljava/lang/ref/SoftReference;".into(), ClassInfo {
             descriptor: "Ljava/lang/ref/SoftReference;".into(),
-            superclass: None,
+            superclass: Some("Ljava/lang/ref/Reference;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
-                MethodInfo { name: "<init>".into(), access_flags: 0x0001, signature: "(Ljava/lang/Object;)V".into(), kind: MethodKind::Abstract },
-                MethodInfo { name: "get".into(), access_flags: 0x0001, signature: "()Ljava/lang/Object;".into(), kind: MethodKind::Abstract },
+                native_method("<init>", "(Ljava/lang/Object;)V", NativeFn::WeakRefInit),
+                native_method("<init>", "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V", NativeFn::WeakRefInit),
+                native_method("get", "()Ljava/lang/Object;", NativeFn::WeakRefFn),
+                native_method("clear", "()V", NativeFn::WeakRefFn),
             ],
         });
         self.classes.insert("Ljava/lang/ref/PhantomReference;".into(), ClassInfo {
             descriptor: "Ljava/lang/ref/PhantomReference;".into(),
-            superclass: None,
+            superclass: Some("Ljava/lang/ref/Reference;".into()),
             static_fields: Vec::new(),
             instance_fields: Vec::new(),
             methods: vec![
-                MethodInfo { name: "<init>".into(), access_flags: 0x0001, signature: "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V".into(), kind: MethodKind::Abstract },
-                MethodInfo { name: "get".into(), access_flags: 0x0001, signature: "()Ljava/lang/Object;".into(), kind: MethodKind::Abstract },
+                native_method("<init>", "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V", NativeFn::WeakRefInit),
+                native_method("get", "()Ljava/lang/Object;", NativeFn::WeakRefFn),
+                native_method("clear", "()V", NativeFn::WeakRefFn),
             ],
         });
         self.classes.insert("Ljava/lang/Thread$State;".into(), ClassInfo {
             descriptor: "Ljava/lang/Thread$State;".into(),
-            superclass: None,
-            static_fields: Vec::new(),
+            superclass: Some("Ljava/lang/Enum;".into()),
+            static_fields: THREAD_STATES
+                .iter().map(|n| FieldInfo { name: n.to_string(), type_desc: "Ljava/lang/Thread$State;".into(), access_flags: 0x4019 }).collect(),
             instance_fields: Vec::new(),
             methods: vec![
                 MethodInfo { name: "values".into(), access_flags: 0x0009, signature: "()[Ljava/lang/Thread$State;".into(), kind: MethodKind::Abstract },
                 MethodInfo { name: "valueOf".into(), access_flags: 0x0009, signature: "(Ljava/lang/String;)Ljava/lang/Thread$State;".into(), kind: MethodKind::Abstract },
             ],
         });
+        for (ordinal, name) in THREAD_STATES.iter().enumerate() {
+            const STATE: &str = "Ljava/lang/Thread$State;";
+            let name_h = self.alloc_string(name);
+            let mut fields = crate::object::FieldMap::default();
+            fields.insert(("Ljava/lang/Enum;".into(), "name".into(), "Ljava/lang/String;".into()), name_h);
+            fields.insert(("Ljava/lang/Enum;".into(), "ordinal".into(), "I".into()), ordinal as u32);
+            let h = self.push_object(Object { class: STATE.into(), fields, kind: ObjectKind::Ordinary, marked: false });
+            self.statics.insert((STATE.into(), name.to_string(), STATE.into()), h);
+        }
     }
 }
+
+const THREAD_STATES: [&str; 6] = ["NEW", "RUNNABLE", "BLOCKED", "WAITING", "TIMED_WAITING", "TERMINATED"];

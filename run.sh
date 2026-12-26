@@ -13,17 +13,24 @@ repo=$(dirname "$(readlink -f -- "$0")")
 base=$(dirname "$repo")
 cd "$base"
 usage() {
-    echo 'Uso: ./run.sh                Launcher oficial Android 2.0 Éclair'
-    echo '     ./run.sh --froyo        Volver a Launcher2 de Android 2.2'
+    echo "ASTEROID · Android 2.x Compatibility Layer"
+    echo 'Uso: ./run.sh                Escritorio de Android 17'
+    echo '     ./run.sh eclair         Escritorio antiguo, con las apps de Android 2.0'
+    echo '     ./run.sh Minecraft      Minecraft 1.26.62.1 (Android 17)'
     echo '     ./run.sh Calculator     APK individual de Android 2.0'
     echo '     ./run.sh --lista        APK disponibles de Android 2.0'
-    echo 'Esc cierra la ventana. Registro en la carpeta de datos de cada sesión.'
+    echo 'Apps de Android 3/4: copia el APK en android-3-4-local/instaladas/'
+    echo 'Apps de Android 17: copia el APK en android-17-local/instaladas/'
+    echo '  (si viene en partes, en una subcarpeta: base.apk y sus split_*.apk)'
+    echo 'Esc cierra la ventana; F2 bloquea la pantalla. Registro en la carpeta de datos de cada sesión.'
 }
 if (( $# > 1 )); then usage >&2; exit 2; fi
 case "${1:-}" in
     --help|-h) usage; exit 0 ;;
     --lista) for f in android-2.0-local/apps/*.apk; do basename "$f" .apk; done; exit 0 ;;
-    ''|--froyo) ;;
+    ''|eclair) ;;
+    Minecraft) [[ -r android-17-local/instaladas/Minecraft.apk ]] || {
+        echo 'Falta android-17-local/instaladas/Minecraft.apk' >&2; exit 1; } ;;
     *) if [[ ! $1 =~ ^[A-Za-z0-9_]+$ || ! -r android-2.0-local/apps/$1.apk ]]; then
            echo "APK desconocido. Consulta ./run.sh --lista" >&2; exit 2
        fi ;;
@@ -53,24 +60,55 @@ prepare_market() {
     printf '%s  %s\n' "$market_sha" "$market" | sha256sum --check --status
 }
 args=()
-if (( $# == 0 )) || [[ $1 == --froyo ]]; then
-    # Keep both launchers' databases separate (three vs. five pages).
-    state="$base/android-2.0-local/escritorio"
-    apk="$base/android-2.0-local/apps/Launcher.apk"
-    if [[ ${1:-} == --froyo ]]; then
-        state="$base/froyo-local"
-        apk="$state/apps/Launcher2.apk"
+size=720x1280
+if [[ -z ${1:-} || $1 == eclair ]]; then
+    # Los dos escritorios comparten tarjeta SD y datos; cada app guarda los
+    # suyos en el espacio de su versión de Android.
+    state="$base/android-2.0-local/escritorio-eclair"
+    apk="$repo/crates/apk/assets/inicio.apk"
+    classic=()
+    if [[ ${1:-} == eclair ]]; then
+        apk="$base/android-2.0-local/apps/Launcher.apk"
+        classic=(Calculator Settings Music AlarmClock Browser Contacts Camera Mms)
     fi
     storage="$base/froyo-local/sdcard"
-    for name in Calculator Settings Music AlarmClock Browser Contacts Camera Mms; do
-        file="$base/froyo-local/apps/$name.apk"
+    for name in "${classic[@]}"; do
+        file="$base/android-2.0-local/apps/$name.apk"
         if [[ -r $file ]]; then args+=(--install "$file"); else echo "Falta $file" >&2; fi
     done
+    # Instalador de paquetes original de Android 2.0: recibe el APK
+    # que descarga Market 2 (ACTION_VIEW application/vnd.android.package-archive).
+    installer="$base/android-2.0-local/apps/PackageInstaller.apk"
+    if [[ -r $installer ]]; then args+=(--install "$installer"); else echo "Falta $installer" >&2; fi
+    # Apps de Android 3/4 instaladas (perfil automático por minSdk/targetSdk):
+    # cualquier APK copiado en android-3-4-local/instaladas aparece en el cajón.
+    for file in "$base"/android-3-4-local/instaladas/*.apk; do
+        [[ -r $file ]] && args+=(--install "$file")
+    done
+    # Apps de Android 17 (perfil Android17, SystemUI 17): Peek 1.1.39.
+    # Las que vienen en varias partes (App Bundle) van en su propia carpeta:
+    # base.apk y, al lado, sus split_*.apk.
+    for file in "$base"/android-17-local/instaladas/*.apk "$base"/android-17-local/instaladas/*/base.apk; do
+        [[ -r $file ]] && args+=(--install "$file")
+    done
+    # Motor web del sistema (WebView de Android 17) y nuestro navegador.
+    engine="$base/android-17-local/webview-xperia/base.apk"
+    if [[ -r $engine ]]; then
+        args+=(--install "$engine" --install "$repo/crates/apk/assets/navegador.apk")
+    else
+        echo "Sin motor web: falta $engine" >&2
+    fi
     if prepare_market; then
         args+=(--install "$market")
     else
         echo 'Market 2 no se pudo descargar o verificar. Se abrirá el escritorio sin la tienda.' >&2
     fi
+elif [[ ${1:-} == Minecraft ]]; then
+    state="$base/android-17-local/ventana/Minecraft"
+    apk="$base/android-17-local/instaladas/Minecraft.apk"
+    storage="$state/sdcard"
+    args+=(--profile Android17)
+    size=1280x720
 else
     state="$base/android-2.0-local/ventana/$1"
     apk="$base/android-2.0-local/apps/$1.apk"
@@ -87,11 +125,13 @@ if [[ ! -x $bin ]]; then
         exit 1
     fi
     CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-    CARGO_PROFILE_RELEASE_PANIC=unwind cargo build --release -p android2-apk --bin apk-run
+    CARGO_PROFILE_RELEASE_PANIC=unwind cargo build --release -p asteroid-apk --bin apk-run
 fi
 log="$state/ventana.log"
-echo "Abriendo $(basename "$apk") · Esc para salir · Registro en $log"
-if "$bin" "$apk" "${args[@]}" --nav --data-dir "$state/data" --storage-dir "$storage" --window >"$log" 2>&1; then
+echo "ASTEROID · Abriendo $(basename "$apk") · Esc para salir · F2 bloquea · Registro en $log"
+# Tamaño inicial. La ventana se puede redimensionar: la pantalla toma su forma
+# en vivo (crates/apk/src/window.rs) y todo se escala con ella.
+if "$bin" "$apk" "${args[@]}" --nav --size "$size" --density 2.0 --data-dir "$state/data" --storage-dir "$storage" --window --bridge >"$log" 2>&1; then
     exit 0
 else
     code=$?

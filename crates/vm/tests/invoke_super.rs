@@ -1,7 +1,7 @@
-use android2_dex::{
+use asteroid_dex::{
     ClassData, ClassDef, CodeItem, DexFile, EncodedMethod, Header, MethodRef, Proto,
 };
-use android2_vm::{Outcome, Vm};
+use asteroid_vm::{Outcome, Vm};
 
 fn const4(dest: u16, lit: u16) -> u16 {
     0x0012 | (dest << 8) | ((lit & 0xf) << 12)
@@ -55,6 +55,7 @@ fn synthetic_super_dex() -> DexFile {
             virtual_methods,
         }),
         static_values_off: 0,
+                static_values: Vec::new(),
     };
     DexFile {
         header: Header {
@@ -76,14 +77,14 @@ fn synthetic_super_dex() -> DexFile {
             data_size: 0,
             data_off: 0,
         },
-        strings: Vec::new(),
-        types: vec!["Ljava/lang/Object;".into(), "LA;".into(), "LB;".into()],
+        strings: Default::default(),
+        types: vec!["Ljava/lang/Object;".into(), "LA;".into(), "LB;".into()].into(),
         protos: vec![Proto {
             shorty: "I".into(),
             return_type: "I".into(),
             parameters: Vec::new(),
-        }],
-        fields: Vec::new(),
+        }].into(),
+        fields: Default::default(),
         methods: vec![
             MethodRef {
                 class_type: "LA;".into(),
@@ -95,7 +96,7 @@ fn synthetic_super_dex() -> DexFile {
                 name: "foo".into(),
                 proto_index: 0,
             },
-        ],
+        ].into(),
         classes: vec![
             mk_class(
                 "LA;",
@@ -117,7 +118,8 @@ fn synthetic_super_dex() -> DexFile {
                     code: Some(lb_foo),
                 }],
             ),
-        ],
+        ].into(),
+        raw: None,
     }
 }
 
